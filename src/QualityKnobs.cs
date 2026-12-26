@@ -32,6 +32,13 @@ namespace Renderforge
         private static PostProcessVolume volume;
         private static bool haveVignetteBase;
         private static bool baseVignette;
+        private static readonly AccessTools.FieldRef<LightingManager, Transform> CurrentLightsRootRef = CreateCurrentLightsRootRef();
+
+        private static AccessTools.FieldRef<LightingManager, Transform> CreateCurrentLightsRootRef()
+        {
+            try { return AccessTools.FieldRefAccess<LightingManager, Transform>("_currentLightsRoot"); }
+            catch (Exception) { return null; }
+        }
 
         // What "Vanilla" means right now, for the UI rows: the captured baseline, else the live value (nothing of
         // ours has been written before the first snapshot, so live == vanilla there). Vignette is null without a volume.
@@ -156,8 +163,8 @@ namespace Renderforge
         private static PostProcessVolume CurrentVolume(LightingManager known)
         {
             LightingManager lm = known ?? GameUtl.GameComponent<LightingManager>();
-            if (lm == null) return null;
-            Transform root = Traverse.Create(lm).Field("_currentLightsRoot").GetValue<Transform>();
+            if (lm == null || CurrentLightsRootRef == null) return null;
+            Transform root = CurrentLightsRootRef(lm);
             return root == null ? null : root.GetComponentInChildren<PostProcessVolume>();
         }
 

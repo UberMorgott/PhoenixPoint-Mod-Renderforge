@@ -260,9 +260,7 @@ namespace Renderforge
             Vector2 refRes = ctrl.CanvasReferenceResolution;
             if (!PerfFixes.IsOn(PerfFixes.BitUiTrackers))
             {
-                holders.Sort((UIObjectTrackerHolder lhs, UIObjectTrackerHolder rhs) =>
-                    Base.UnityUtil.GetGuiScreenBounds((Component)lhs, refRes).min.y.CompareTo(
-                        Base.UnityUtil.GetGuiScreenBounds((Component)rhs, refRes).min.y));
+                SortTrackerHoldersVanilla(holders, refRes);
                 return;
             }
 
@@ -288,6 +286,14 @@ namespace Renderforge
                 holders[i] = _sortItems[i];
             }
             Array.Clear(_sortItems, 0, count);
+        }
+
+        // Kept separate so Roslyn never hoists the closure display class to SortTrackerHolders's entry.
+        private static void SortTrackerHoldersVanilla(List<UIObjectTrackerHolder> holders, Vector2 refRes)
+        {
+            holders.Sort((UIObjectTrackerHolder lhs, UIObjectTrackerHolder rhs) =>
+                Base.UnityUtil.GetGuiScreenBounds((Component)lhs, refRes).min.y.CompareTo(
+                    Base.UnityUtil.GetGuiScreenBounds((Component)rhs, refRes).min.y));
         }
 
         private static float ComputeGuiMinY(Component comp, Vector2 referenceResolution)
@@ -896,28 +902,33 @@ namespace Renderforge
         private static readonly MethodInfo TargetMoveNext =
             PerfUiGeo.FindEnumeratorMoveNext(typeof(MistRendererSystem), "ProcessInstanceData");
 
-        private static readonly FieldInfo OwnerField = ResolveOwnerField(TargetMoveNext?.DeclaringType);
+        private static readonly Func<object, MistRendererSystem> OwnerGetter = ResolveOwnerGetter(TargetMoveNext?.DeclaringType);
 
-        private static FieldInfo ResolveOwnerField(Type smType)
+        private static Func<object, MistRendererSystem> ResolveOwnerGetter(Type smType)
         {
             if (smType == null) return null;
             FieldInfo[] fields = smType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             for (int i = 0; i < fields.Length; i++)
             {
                 if (fields[i].FieldType == typeof(MistRendererSystem))
-                    return fields[i];
+                {
+                    ParameterExpression pObj = Expression.Parameter(typeof(object), "sm");
+                    return Expression.Lambda<Func<object, MistRendererSystem>>(
+                        Expression.Field(Expression.Convert(pObj, smType), fields[i]),
+                        pObj).Compile();
+                }
             }
             return null;
         }
 
-        static bool Prepare() => TargetMoveNext != null && OwnerField != null;
+        static bool Prepare() => TargetMoveNext != null && OwnerGetter != null;
 
         static MethodBase TargetMethod() => TargetMoveNext;
 
         static void Postfix(object __instance)
         {
-            if (__instance == null || OwnerField == null) return;
-            var owner = OwnerField.GetValue(__instance) as MistRendererSystem;
+            if (__instance == null || OwnerGetter == null) return;
+            MistRendererSystem owner = OwnerGetter(__instance);
             if (owner != null)
                 PerfUiGeo.ResetMistSettle(owner);
         }

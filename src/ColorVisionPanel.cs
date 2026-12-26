@@ -10,15 +10,31 @@ namespace Renderforge
     internal static class ColorVisionPanel
     {
         private const string PickerName = "RenderforgeColorVision";
+        private static readonly Action<int> OnModeAction = OnMode;
         private static ArrowPickerController picker;
         private static bool loggedError;
+        private static string cachedLabelsLang;
+        private static string[] cachedLabels;
 
         // Index == ColorVisionMode (declared None, Deuteranopia, Protanopia, Tritanopia).
-        private static string[] Labels => new[] {
-            DlssConfig.Loc("None", "Нет"),
-            DlssConfig.Loc("Deuteranopia", "Дейтеранопия"),
-            DlssConfig.Loc("Protanopia", "Протанопия"),
-            DlssConfig.Loc("Tritanopia", "Тританопия") };
+        private static string[] Labels
+        {
+            get
+            {
+                string lang = DlssConfig.Language;
+                if (cachedLabels != null && string.Equals(cachedLabelsLang, lang, StringComparison.Ordinal))
+                    return cachedLabels;
+                cachedLabelsLang = lang;
+                cachedLabels = new[]
+                {
+                    DlssConfig.Loc("None", "Нет"),
+                    DlssConfig.Loc("Deuteranopia", "Дейтеранопия"),
+                    DlssConfig.Loc("Protanopia", "Протанопия"),
+                    DlssConfig.Loc("Tritanopia", "Тританопия")
+                };
+                return cachedLabels;
+            }
+        }
 
         /// <summary>The ONE activation gate. Both DlssDriver.Step (start the pipeline) and the per-frame
         /// submission (Dlss_SetColorVision) call this, so they cannot drift apart and leave an uncorrected
@@ -43,7 +59,8 @@ namespace Renderforge
             GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("Colour vision", "Цветовое зрение").ToUpperInvariant());
             picker.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
             picker.gameObject.SetActive(true);
-            picker.Init(Labels.Length, Mathf.Clamp((int)cfg.ColorVision, 0, Labels.Length - 1), OnMode);
+            var labels = Labels;
+            picker.Init(labels.Length, Mathf.Clamp((int)cfg.ColorVision, 0, labels.Length - 1), OnModeAction);
             Sync();
             return picker.transform;
         }
@@ -53,9 +70,10 @@ namespace Renderforge
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg == null || picker == null) return;
-            int index = Mathf.Clamp((int)cfg.ColorVision, 0, Labels.Length - 1);
-            Pickers.ReInit(picker, Labels.Length, index, OnMode);
-            GraphicsPanel.SetRaw(picker.CurrentItem, picker.CurrentItemText, Labels[index]);
+            var labels = Labels;
+            int index = Mathf.Clamp((int)cfg.ColorVision, 0, labels.Length - 1);
+            Pickers.ReInit(picker, labels.Length, index, OnModeAction);
+            GraphicsPanel.SetRaw(picker.CurrentItem, picker.CurrentItemText, labels[index]);
             GraphicsPanel.Grey(picker.CurrentItem.gameObject, false);
             GraphicsPanel.Tip(picker.CentralButton.gameObject, DlssConfig.Loc(
                 "Redistributes the colours the eye cannot separate onto the channels it can, at full strength. Scene only; the HUD stays unchanged.",

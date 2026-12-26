@@ -15,14 +15,34 @@ namespace Renderforge
         private const string PickerName = "RenderforgeSceneStyle";
         private const string StrengthName = "RenderforgeSceneStyleStrength";
         private const string PixelName = "RenderforgePixelSize";
+        private static readonly string[] RowNames = { PickerName, StrengthName, PixelName };
+        private static readonly Action<int> OnStyleAction = OnStyle;
+        private static readonly UnityEngine.Events.UnityAction<float> OnStrengthAction = OnStrength;
+        private static readonly UnityEngine.Events.UnityAction<float> OnPixelSizeAction = OnPixelSize;
         private static ArrowPickerController picker;
         private static Slider strength, pixelSize;
         private static Transform strengthValue, pixelValue;
         private static bool loggedError;
+        private static string cachedLabelsLang;
+        private static string[] cachedLabels;
 
-        private static string[] Labels => new[] {
-            DlssConfig.Loc("Off", "Выкл"), DlssConfig.Loc("Cartoon", "Мультфильм"),
-            DlssConfig.Loc("Pixel art", "Пиксель-арт") };
+        private static string[] Labels
+        {
+            get
+            {
+                string lang = DlssConfig.Language;
+                if (cachedLabels != null && string.Equals(cachedLabelsLang, lang, StringComparison.Ordinal))
+                    return cachedLabels;
+                cachedLabelsLang = lang;
+                cachedLabels = new[]
+                {
+                    DlssConfig.Loc("Off", "Выкл"),
+                    DlssConfig.Loc("Cartoon", "Мультфильм"),
+                    DlssConfig.Loc("Pixel art", "Пиксель-арт")
+                };
+                return cachedLabels;
+            }
+        }
 
         internal static bool Active(DlssConfig cfg) => cfg != null && cfg.SceneStyle >= SceneStyle.Cartoon
             && cfg.SceneStyle <= SceneStyle.PixelArt && cfg.SceneStyleStrength > 0;
@@ -43,12 +63,12 @@ namespace Renderforge
             GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("Scene style", "Стиль сцены").ToUpperInvariant());
             picker.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
             picker.gameObject.SetActive(true);
-            picker.Init(Labels.Length, Mathf.Clamp((int)cfg.SceneStyle, 0, 2), OnStyle);
+            picker.Init(Labels.Length, Mathf.Clamp((int)cfg.SceneStyle, 0, 2), OnStyleAction);
             var row = BuildSlider(panel, picker.transform, StrengthName,
                 DlssConfig.Loc("Style strength", "Сила стилизации"), 0, 100, cfg.SceneStyleStrength,
-                ref strength, ref strengthValue, OnStrength);
+                ref strength, ref strengthValue, OnStrengthAction);
             row = BuildSlider(panel, row, PixelName, DlssConfig.Loc("Pixel block size", "Размер пикселя"),
-                2, 16, cfg.PixelSize, ref pixelSize, ref pixelValue, OnPixelSize);
+                2, 16, cfg.PixelSize, ref pixelSize, ref pixelValue, OnPixelSizeAction);
             Sync();
             return row;
         }
@@ -90,8 +110,9 @@ namespace Renderforge
             int index = Mathf.Clamp((int)cfg.SceneStyle, 0, 2);
             if (picker != null)
             {
-                Pickers.ReInit(picker, Labels.Length, index, OnStyle);
-                GraphicsPanel.SetRaw(picker.CurrentItem, picker.CurrentItemText, Labels[index]);
+                var labels = Labels;
+                Pickers.ReInit(picker, labels.Length, index, OnStyleAction);
+                GraphicsPanel.SetRaw(picker.CurrentItem, picker.CurrentItemText, labels[index]);
                 GraphicsPanel.Tip(picker.CentralButton.gameObject, DlssConfig.Loc(
                     "Cartoon: colour bands and contrast outlines. Pixel art: 4-pixel blocks by default, a gentle palette reduction, no extra outlines. Adjust block size from 2 to 16. Scene only; the HUD stays unchanged.",
                     "Мультфильм: ступени цвета и контрастные контуры. Пиксель-арт: блоки по 4 пикселя, мягкое сокращение палитры, без дополнительных контуров. Размер блока — от 2 до 16. Только сцена, интерфейс не меняется."));
@@ -113,9 +134,9 @@ namespace Renderforge
         internal static void Hide(Transform content)
         {
             if (content == null) return;
-            foreach (string name in new[] { PickerName, StrengthName, PixelName })
+            for (int i = 0; i < RowNames.Length; i++)
             {
-                var row = content.Find(name);
+                var row = content.Find(RowNames[i]);
                 if (row != null) row.gameObject.SetActive(false);
             }
         }
@@ -128,27 +149,53 @@ namespace Renderforge
             picker = null; strength = pixelSize = null; strengthValue = pixelValue = null; loggedError = false;
         }
 
-        private static void OnStyle(int index) => Change(cfg => cfg.SceneStyle = (SceneStyle)Mathf.Clamp(index, 0, 2));
-        private static void OnStrength(float raw) => Change(cfg => cfg.SceneStyleStrength = Mathf.Clamp((int)raw, 0, 100));
-        private static void OnPixelSize(float raw) => Change(cfg => cfg.PixelSize = Mathf.Clamp((int)raw, 2, 16));
-
-        private static void Change(Action<DlssConfig> change)
+        private static void OnStyle(int index)
         {
             try
             {
                 var cfg = RenderforgeMod.Instance?.Cfg;
                 if (cfg == null) return;
-                change(cfg);
+                cfg.SceneStyle = (SceneStyle)Mathf.Clamp(index, 0, 2);
                 RenderforgeMod.SaveConfig();
                 // The existing driver polls these values every frame, including the full-resolution Off path.
                 // No AttachAndApply/feature teardown is needed for a style control.
                 Sync();
             }
-            catch (Exception ex)
+            catch (Exception ex) { LogError(ex); }
+        }
+
+        private static void OnStrength(float raw)
+        {
+            try
             {
-                if (!loggedError) RenderforgeMod.Instance?.Logger.LogError("Renderforge scene style: " + ex);
-                loggedError = true;
+                var cfg = RenderforgeMod.Instance?.Cfg;
+                if (cfg == null) return;
+                int v = Mathf.Clamp((int)raw, 0, 100);
+                cfg.SceneStyleStrength = v;
+                RenderforgeMod.SaveConfig();
+                SyncSlider(strength, strengthValue, cfg.SceneStyle != SceneStyle.Off, v, "%");
             }
+            catch (Exception ex) { LogError(ex); }
+        }
+
+        private static void OnPixelSize(float raw)
+        {
+            try
+            {
+                var cfg = RenderforgeMod.Instance?.Cfg;
+                if (cfg == null) return;
+                int v = Mathf.Clamp((int)raw, 2, 16);
+                cfg.PixelSize = v;
+                RenderforgeMod.SaveConfig();
+                SyncSlider(pixelSize, pixelValue, cfg.SceneStyle == SceneStyle.PixelArt, v, " px");
+            }
+            catch (Exception ex) { LogError(ex); }
+        }
+
+        private static void LogError(Exception ex)
+        {
+            if (!loggedError) RenderforgeMod.Instance?.Logger.LogError("Renderforge scene style: " + ex);
+            loggedError = true;
         }
     }
 }

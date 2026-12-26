@@ -25,6 +25,8 @@ namespace Renderforge
             public Slider Slider;
             public Transform Value;
             public Func<int, string> Fmt;   // readout; null = the raw integer
+            public UnityEngine.Events.UnityAction<float> OnSlide;
+            public void HandleSlide(float raw) => GradePanel.OnChanged(this, raw);
         }
 
         /// <summary>The ONE source of defaults = DlssConfig's field initializers; Active and ResetAll read it.</summary>
@@ -68,6 +70,7 @@ namespace Renderforge
                 Min = 0, Max = 200, Get = c => c.Saturation, Set = (c, v) => c.Saturation = v },
         };
         private const string ResetName = "RenderforgeImageReset";
+        private static readonly PhoenixPoint.Common.View.ViewControllers.PhoenixGeneralButton.ClickedEventHandler OnResetAction = OnReset;
         private static ArrowPickerController reset;
         private static bool loggedError;
 
@@ -109,8 +112,8 @@ namespace Renderforge
                 knob.Slider.minValue = knob.Min;
                 knob.Slider.maxValue = knob.Max;
                 knob.Slider.onValueChanged.RemoveAllListeners();
-                var captured = knob;
-                knob.Slider.onValueChanged.AddListener(v => OnChanged(captured, v));
+                if (knob.OnSlide == null) knob.OnSlide = knob.HandleSlide;
+                knob.Slider.onValueChanged.AddListener(knob.OnSlide);
                 GraphicsPanel.Tip(knob.Slider.gameObject, DlssConfig.Loc(knob.TipEn, knob.TipRu));
             }
             Sync();
@@ -142,7 +145,7 @@ namespace Renderforge
             reset.PreviousArrow.gameObject.SetActive(false);
             reset.NextArrow.gameObject.SetActive(false);
             reset.CentralButton.SetEnabled(true);
-            reset.CentralButton.PointerClicked = OnReset;   // assignment, not +=: a rebuilt panel must not stack handlers
+            reset.CentralButton.PointerClicked = OnResetAction;   // assignment, not +=: a rebuilt panel must not stack handlers
             GraphicsPanel.SetRaw(reset.CurrentItem, reset.CurrentItemText,   // one short verb: the long label wrapped and clipped inside the button
                 DlssConfig.Loc("Reset", "Сбросить").ToUpperInvariant());
             GraphicsPanel.Tip(reset.CentralButton.gameObject, DlssConfig.Loc(

@@ -1,7 +1,7 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Base.Cameras;
@@ -29,6 +29,7 @@ namespace Renderforge
         private static long _seeThroughSkipped;
         private static long _faderUpdateVisibleSkipped;
         private static long _faderParticlesCached;
+        private static long _faderSharedMatCountHits;
         private static long _colorGradingSkipped;
         private static long _decalsAuxSkipped;
         private static long _decalsDeadPruned;
@@ -37,6 +38,9 @@ namespace Renderforge
 
         // ---- #2 ObstructFader / Sobel / DarkVolumes shared helpers & caches
         private static readonly List<ParticleSystemRenderer> ParticleRendererScratch = new List<ParticleSystemRenderer>(8);
+        private static readonly List<Material> SharedMaterialsScratch = new List<Material>(8);
+        private static MapPlotDef _lastPlotDef;
+        private static string _lastPlotDefName;
 
         private static readonly Func<ObstructFader, bool> ShouldRemoveInsteadOfFadeFn = CreateShouldRemoveDelegate();
         private static readonly AccessTools.FieldRef<Camera> SobelCameraFieldRef = CreateStaticFieldRef<Camera>(typeof(ObstructFader), "_sobelCamera");
@@ -118,7 +122,13 @@ namespace Renderforge
             CreateStaticFieldRef<DebugManager>(typeof(DebugManager), "singleton");
         private static readonly Func<bool> XrEnabledGetter = CreateXrEnabledGetter();
 
-        private static readonly List<object> PruneKeysScratch = new List<object>(8);
+        private delegate bool CollectDecalPruneFn(DynamicDecals sys, bool includeBlocked, int onlyIfCountAbove, List<Camera> keysOut, List<object> dataOut);
+
+        private static readonly CollectDecalPruneFn CollectDecalPrune = CreateCollectDecalPruneThunk();
+        private static readonly Action<DynamicDecals, Camera> RemoveDecalCam = CreateRemoveDecalCamThunk();
+        private static readonly Action<object, Camera> TerminateDecalData = CreateTerminateDecalDataThunk();
+
+        private static readonly List<Camera> PruneKeysScratch = new List<Camera>(8);
         private static readonly List<object> PruneDataScratch = new List<object>(8);
         private static int _seeThroughPassMask = -1;
         private static int _fogOfWarMask = -1;
@@ -159,12 +169,191 @@ namespace Renderforge
             catch (Exception) { return null; }
         }
 
+        private static CollectDecalPruneFn CreateCollectDecalPruneThunk()
+        {
+            if (DynamicDecalsCameraDataField == null || CameraDataType == null) return null;
+            try
+            {
+                Type dictType = DynamicDecalsCameraDataField.FieldType;
+                Type kvType = typeof(KeyValuePair<,>).MakeGenericType(typeof(Camera), CameraDataType);
+                MethodInfo dictCount = dictType.GetProperty("Count")?.GetGetMethod();
+                MethodInfo dictGetEnum = dictType.GetMethod("GetEnumerator", Type.EmptyTypes);
+                // GetNestedType("Enumerator") returns the open generic definition on Mono; ReturnType is the closed struct.
+                Type enumType = dictGetEnum?.ReturnType;
+                MethodInfo enumMoveNext = enumType?.GetMethod("MoveNext", Type.EmptyTypes);
+                MethodInfo enumCurrent = enumType?.GetProperty("Current")?.GetGetMethod();
+                MethodInfo enumDispose = enumType?.GetMethod("Dispose", Type.EmptyTypes);
+                MethodInfo kvKey = kvType.GetProperty("Key")?.GetGetMethod();
+                MethodInfo kvVal = kvType.GetProperty("Value")?.GetGetMethod();
+                MethodInfo pred = AccessTools.Method(typeof(PerfRender), nameof(ShouldPruneDecalCam), new[] { typeof(Camera), typeof(bool) });
+                MethodInfo listCamAdd = typeof(List<Camera>).GetMethod("Add", new[] { typeof(Camera) });
+                MethodInfo listObjAdd = typeof(List<object>).GetMethod("Add", new[] { typeof(object) });
+                MethodInfo listCamCount = typeof(List<Camera>).GetProperty("Count")?.GetGetMethod();
+                if (dictCount == null || dictGetEnum == null || enumMoveNext == null || enumCurrent == null
+                    || enumDispose == null || kvKey == null || kvVal == null || pred == null
+                    || listCamAdd == null || listObjAdd == null || listCamCount == null)
+                    return null;
+
+                var dm = new DynamicMethod(
+                    "RfCollectDecalPrune",
+                    typeof(bool),
+                    new[] { typeof(DynamicDecals), typeof(bool), typeof(int), typeof(List<Camera>), typeof(List<object>) },
+                    typeof(DynamicDecals),
+                    true);
+                ILGenerator il = dm.GetILGenerator();
+                LocalBuilder locDict = il.DeclareLocal(dictType);
+                LocalBuilder locEnum = il.DeclareLocal(enumType);
+                LocalBuilder locKv = il.DeclareLocal(kvType);
+                LocalBuilder locCam = il.DeclareLocal(typeof(Camera));
+                Label lblRetFalse = il.DefineLabel();
+                Label lblLoop = il.DefineLabel();
+                Label lblEndLoop = il.DefineLabel();
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, DynamicDecalsCameraDataField);
+                il.Emit(OpCodes.Stloc, locDict);
+                il.Emit(OpCodes.Ldloc, locDict);
+                il.Emit(OpCodes.Brfalse, lblRetFalse);
+                il.Emit(OpCodes.Ldloc, locDict);
+                il.Emit(OpCodes.Callvirt, dictCount);
+                il.Emit(OpCodes.Ldarg_2);
+                il.Emit(OpCodes.Ble, lblRetFalse);
+
+                il.Emit(OpCodes.Ldloc, locDict);
+                il.Emit(OpCodes.Callvirt, dictGetEnum);
+                il.Emit(OpCodes.Stloc, locEnum);
+
+                il.MarkLabel(lblLoop);
+                il.Emit(OpCodes.Ldloca, locEnum);
+                il.Emit(OpCodes.Call, enumMoveNext);
+                il.Emit(OpCodes.Brfalse, lblEndLoop);
+
+                il.Emit(OpCodes.Ldloca, locEnum);
+                il.Emit(OpCodes.Call, enumCurrent);
+                il.Emit(OpCodes.Stloc, locKv);
+                il.Emit(OpCodes.Ldloca, locKv);
+                il.Emit(OpCodes.Call, kvKey);
+                il.Emit(OpCodes.Stloc, locCam);
+
+                il.Emit(OpCodes.Ldloc, locCam);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Call, pred);
+                il.Emit(OpCodes.Brfalse, lblLoop);
+
+                il.Emit(OpCodes.Ldarg_3);
+                il.Emit(OpCodes.Ldloc, locCam);
+                il.Emit(OpCodes.Callvirt, listCamAdd);
+                il.Emit(OpCodes.Ldarg_S, (byte)4);
+                il.Emit(OpCodes.Ldloca, locKv);
+                il.Emit(OpCodes.Call, kvVal);
+                il.Emit(OpCodes.Callvirt, listObjAdd);
+                il.Emit(OpCodes.Br, lblLoop);
+
+                il.MarkLabel(lblEndLoop);
+                il.Emit(OpCodes.Ldloca, locEnum);
+                il.Emit(OpCodes.Call, enumDispose);
+                il.Emit(OpCodes.Ldarg_3);
+                il.Emit(OpCodes.Callvirt, listCamCount);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Cgt);
+                il.Emit(OpCodes.Ret);
+
+                il.MarkLabel(lblRetFalse);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                return (CollectDecalPruneFn)dm.CreateDelegate(typeof(CollectDecalPruneFn));
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static Action<DynamicDecals, Camera> CreateRemoveDecalCamThunk()
+        {
+            if (DynamicDecalsCameraDataField == null) return null;
+            try
+            {
+                MethodInfo dictRemove = DynamicDecalsCameraDataField.FieldType.GetMethod("Remove", new[] { typeof(Camera) });
+                if (dictRemove == null) return null;
+                var dm = new DynamicMethod(
+                    "RfRemoveDecalCam",
+                    typeof(void),
+                    new[] { typeof(DynamicDecals), typeof(Camera) },
+                    typeof(DynamicDecals),
+                    true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, DynamicDecalsCameraDataField);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Callvirt, dictRemove);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ret);
+                return (Action<DynamicDecals, Camera>)dm.CreateDelegate(typeof(Action<DynamicDecals, Camera>));
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static Action<object, Camera> CreateTerminateDecalDataThunk()
+        {
+            if (CameraDataType == null || CameraDataTerminate == null) return null;
+            try
+            {
+                var dm = new DynamicMethod(
+                    "RfTerminateDecalData",
+                    typeof(void),
+                    new[] { typeof(object), typeof(Camera) },
+                    typeof(DynamicDecals),
+                    true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Castclass, CameraDataType);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Callvirt, CameraDataTerminate);
+                il.Emit(OpCodes.Ret);
+                return (Action<object, Camera>)dm.CreateDelegate(typeof(Action<object, Camera>));
+            }
+            catch (Exception) { return null; }
+        }
+
+        internal static bool ShouldPruneDecalCam(Camera cam, bool includeBlocked)
+        {
+            return !cam || (includeBlocked && IsBlockedAuxCamera(cam));
+        }
+
+        internal static string GetPlotDefName(MapPlotDef def)
+        {
+            if (!ReferenceEquals(def, _lastPlotDef))
+            {
+                _lastPlotDef = def;
+                _lastPlotDefName = def != null ? def.name : null;
+            }
+            return _lastPlotDefName;
+        }
+
+        internal static int GetSharedMaterialCount(Renderer r)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitObstructFader) || r == null)
+                return r.sharedMaterials.Length;
+            SharedMaterialsScratch.Clear();
+            try
+            {
+                r.GetSharedMaterials(SharedMaterialsScratch);
+                _faderSharedMatCountHits++;
+                return SharedMaterialsScratch.Count;
+            }
+            finally
+            {
+                SharedMaterialsScratch.Clear();
+            }
+        }
+
         internal static void Reset()
         {
             _resetGen++;
             _faderStates = new ConditionalWeakTable<ObstructFader, FaderState>();
             _colorGradingCaches = new ConditionalWeakTable<object, ColorGradingCache>();
             ParticleRendererScratch.Clear();
+            SharedMaterialsScratch.Clear();
+            _lastPlotDef = null;
+            _lastPlotDefName = null;
 
             // If we suppressed the Sobel camera and the fix is now off (toggle/disable), restore it immediately.
             if (_sobelSuppressed && !PerfFixes.IsOn(PerfFixes.BitObstructFader))
@@ -201,6 +390,7 @@ namespace Renderforge
             sb.Append(" | render: seeThroughSkip=").Append(_seeThroughSkipped)
               .Append(" faderVisSkip=").Append(_faderUpdateVisibleSkipped)
               .Append(" faderPartHit=").Append(_faderParticlesCached)
+              .Append(" faderMatCnt=").Append(_faderSharedMatCountHits)
               .Append(" lutSkip=").Append(_colorGradingSkipped)
               .Append(" decalsAuxSkip=").Append(_decalsAuxSkipped)
               .Append(" decalsPruned=").Append(_decalsDeadPruned);
@@ -672,42 +862,36 @@ namespace Renderforge
 
         internal static void PruneDecalCameras(bool includeBlocked, int onlyIfCountAbove = 0)
         {
-            if (!DynamicDecals.Initialized || DynamicDecalsCameraDataField == null) return;
+            if (!DynamicDecals.Initialized || CollectDecalPrune == null || RemoveDecalCam == null) return;
             DynamicDecals sys = DynamicDecals.System;
             if (sys == null) return;
-            var dict = DynamicDecalsCameraDataField.GetValue(sys) as IDictionary;
-            if (dict == null || dict.Count <= onlyIfCountAbove) return;
 
             PruneKeysScratch.Clear();
             PruneDataScratch.Clear();
-            foreach (DictionaryEntry entry in dict)
+            try
             {
-                var cam = entry.Key as Camera;
-                bool dead = !cam;
-                if (dead || (includeBlocked && IsBlockedAuxCamera(cam)))
+                if (!CollectDecalPrune(sys, includeBlocked, onlyIfCountAbove, PruneKeysScratch, PruneDataScratch))
+                    return;
+
+                for (int i = 0; i < PruneKeysScratch.Count; i++)
                 {
-                    PruneKeysScratch.Add(entry.Key);
-                    PruneDataScratch.Add(entry.Value);
+                    Camera cam = PruneKeysScratch[i];
+                    object data = PruneDataScratch[i];
+                    bool dead = !cam;
+                    if (data != null && TerminateDecalData != null)
+                    {
+                        try { TerminateDecalData(data, dead ? null : cam); }
+                        catch (Exception) { }
+                    }
+                    RemoveDecalCam(sys, cam);
+                    if (dead) _decalsDeadPruned++;
                 }
             }
-
-            for (int i = 0; i < PruneKeysScratch.Count; i++)
+            finally
             {
-                object key = PruneKeysScratch[i];
-                var cam = key as Camera;
-                object data = PruneDataScratch[i];
-                bool dead = !cam;
-                if (data != null && CameraDataTerminate != null)
-                {
-                    try { CameraDataTerminate.Invoke(data, new object[] { dead ? null : cam }); }
-                    catch (Exception) { }
-                }
-                dict.Remove(key);
-                if (dead) _decalsDeadPruned++;
+                PruneKeysScratch.Clear();
+                PruneDataScratch.Clear();
             }
-
-            PruneKeysScratch.Clear();
-            PruneDataScratch.Clear();
         }
 
         internal static void NoteClearedRenderersMarked() => _clearedRenderersMarked = true;
@@ -762,6 +946,38 @@ namespace Renderforge
             => PerfRender.HandleUpdateVisiblePostfix(__instance, ____visible, __state);
     }
 
+    [HarmonyPatch(typeof(ObstructFader), "UpdateSobelFader")]
+    internal static class ObstructFader_UpdateSobelFader_Patch
+    {
+        private static readonly MethodInfo SharedMaterialsGetter =
+            AccessTools.PropertyGetter(typeof(Renderer), nameof(Renderer.sharedMaterials));
+        private static readonly MethodInfo GetCountHelper =
+            AccessTools.Method(typeof(PerfRender), nameof(PerfRender.GetSharedMaterialCount), new[] { typeof(Renderer) });
+
+        static bool Prepare() => SharedMaterialsGetter != null && GetCountHelper != null;
+
+        static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var codes = new List<CodeInstruction>(instructions);
+            for (int i = 0; i < codes.Count - 1; i++)
+            {
+                if (codes[i].opcode == OpCodes.Callvirt
+                    && Equals(codes[i].operand, SharedMaterialsGetter)
+                    && codes[i + 1].opcode == OpCodes.Ldlen)
+                {
+                    int removeCount = (i + 2 < codes.Count && codes[i + 2].opcode == OpCodes.Conv_I4) ? 3 : 2;
+                    var replacement = new CodeInstruction(OpCodes.Call, GetCountHelper);
+                    replacement.labels.AddRange(codes[i].labels);
+                    replacement.blocks.AddRange(codes[i].blocks);
+                    codes.RemoveRange(i, removeCount);
+                    codes.Insert(i, replacement);
+                    break;
+                }
+            }
+            return codes;
+        }
+    }
+
     [HarmonyPatch(typeof(DarkVolumesManager), nameof(DarkVolumesManager.IsPositionHidden))]
     internal static class DarkVolumesManager_IsPositionHidden_Patch
     {
@@ -787,7 +1003,9 @@ namespace Renderforge
                 if (!lookedUp)
                 {
                     lookedUp = true;
-                    ____revealedPositions.TryGetValue(____plot.MapPlotDef.name, out revealed);
+                    string plotName = PerfRender.GetPlotDefName(____plot.MapPlotDef);
+                    if (plotName != null)
+                        ____revealedPositions.TryGetValue(plotName, out revealed);
                 }
                 if (revealed == null || !revealed.Contains(volume.transform.position))
                 {

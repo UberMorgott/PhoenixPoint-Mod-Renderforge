@@ -34,6 +34,7 @@ namespace Renderforge
         private static readonly Dictionary<Renderer, MotionVectorGenerationMode> saved = new Dictionary<Renderer, MotionVectorGenerationMode>();
         private static readonly FieldInfo sceneDecals = AccessTools.Field(typeof(MaterialDecalComponent), "SceneDecals");
         private static readonly List<Renderer> scratch = new List<Renderer>();
+        private static readonly List<Renderer> pruneScratch = new List<Renderer>(64);
         private static bool armed, failed;
         private static int pruneAt = 1024;
         private static int decals, rotators, late;   // PPCLI Status counters, reset per arm
@@ -121,8 +122,12 @@ namespace Renderforge
         /// <summary>Geoscape travel-path decals are spawned and destroyed all campaign long: drop their dead keys.</summary>
         private static void Prune()
         {
-            var dead = saved.Keys.Where(k => k == null).ToList();
-            foreach (var k in dead) saved.Remove(k);
+            pruneScratch.Clear();
+            foreach (var k in saved.Keys)
+                if (k == null) pruneScratch.Add(k);
+            for (int i = 0; i < pruneScratch.Count; i++)
+                saved.Remove(pruneScratch[i]);
+            pruneScratch.Clear();
             pruneAt = Mathf.Max(1024, saved.Count * 2);
         }
 

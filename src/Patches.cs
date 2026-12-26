@@ -56,7 +56,7 @@ namespace Renderforge
         {
             try
             {
-                if (MipBias.UiPin && __0 != null && __0.mipmapCount > 1 && !MipBias.Skip(__0.name))
+                if (MipBias.UiPin && __0 != null && __0.mipmapCount > 1)
                     MipBias.PinUi(__0);   // capture original bias before first write and pin as UI
             }
             catch (Exception) { }

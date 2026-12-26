@@ -24,6 +24,33 @@ namespace Renderforge
 
     public partial class Overlay
     {
+        [ThreadStatic] private static char[] intDigits;
+
+        internal static void AppendInt(StringBuilder dst, int v)
+        {
+            if (v == 0) { dst.Append('0'); return; }
+            uint u;
+            if (v < 0)
+            {
+                dst.Append('-');
+                u = unchecked((uint)(-(long)v));
+            }
+            else
+            {
+                u = (uint)v;
+            }
+            if (u < 10u) { dst.Append((char)('0' + u)); return; }
+            char[] buf = intDigits ?? (intDigits = new char[10]);
+            int n = 0;
+            while (u > 0u)
+            {
+                uint q = u / 10u;
+                buf[n++] = (char)('0' + (u - q * 10u));
+                u = q;
+            }
+            for (int i = n - 1; i >= 0; i--) dst.Append(buf[i]);
+        }
+
         internal static void AppendFixed(StringBuilder dst, float v, int decimals)
         {
             if (float.IsNaN(v) || float.IsInfinity(v)) { dst.Append('0'); return; }
@@ -31,7 +58,7 @@ namespace Renderforge
             int scaled = (int)Math.Round(v * scale);
             if (scaled < 0) { dst.Append('-'); scaled = -scaled; }
             int whole = scaled / scale;
-            if (whole < 10) dst.Append((char)('0' + whole)); else dst.Append(whole);
+            AppendInt(dst, whole);
             dst.Append('.');
             int frac = scaled % scale;
             if (decimals == 2) dst.Append((char)('0' + frac / 10)).Append((char)('0' + frac % 10));

@@ -16,6 +16,15 @@ namespace Renderforge
         private const string AnisoName = "RenderforgeAniso";
         private const string LodName = "RenderforgeLodBias";
 
+        private static readonly string[] RowNames = { VignetteName, ShadowName, AnisoName, LodName };
+        private static readonly Action<int> OnVignetteAction = OnVignette;
+        private static readonly Action<int> OnShadowAction = OnShadow;
+        private static readonly Action<int> OnAnisoAction = OnAniso;
+        private static readonly UnityEngine.Events.UnityAction<float> OnLodAction = OnLod;
+        private static readonly string[] vignetteLabels = new string[2];
+        private static readonly string[] shadowLabels = new string[2];
+        private static readonly string[] anisoLabels = new string[2];
+
         private static ArrowPickerController vignette, shadow, aniso;
         private static Slider lod;
         private static Transform lodValue;
@@ -24,9 +33,27 @@ namespace Renderforge
         private static string Vanilla { get { return DlssConfig.Loc("Vanilla", "Как в игре"); } }
         /// <summary>"Vanilla (High)": the Vanilla position names the value it currently stands for (QualityKnobs baseline).</summary>
         private static string VanillaWith(string live) { return live == null ? Vanilla : Vanilla + " (" + live + ")"; }
-        private static string[] VignetteLabels { get { return new[] { VanillaWith(VignetteLive), DlssConfig.Loc("Off", "Выкл") }; } }
-        private static string[] ShadowLabels { get { return new[] { VanillaWith(ShadowLive), DlssConfig.Loc("Very High", "Очень высокое") }; } }
-        private static string[] AnisoLabels { get { return new[] { VanillaWith(AnisoLive), "16x" }; } }
+
+        private static string[] FillVignetteLabels()
+        {
+            vignetteLabels[0] = VanillaWith(VignetteLive);
+            vignetteLabels[1] = DlssConfig.Loc("Off", "Выкл");
+            return vignetteLabels;
+        }
+
+        private static string[] FillShadowLabels()
+        {
+            shadowLabels[0] = VanillaWith(ShadowLive);
+            shadowLabels[1] = DlssConfig.Loc("Very High", "Очень высокое");
+            return shadowLabels;
+        }
+
+        private static string[] FillAnisoLabels()
+        {
+            anisoLabels[0] = VanillaWith(AnisoLive);
+            anisoLabels[1] = "16x";
+            return anisoLabels;
+        }
 
         private static string VignetteLive
         {
@@ -77,11 +104,11 @@ namespace Renderforge
         {
             if (panel.TextureQualityPicker == null || after == null) return after;
             after = Picker(panel, after, VignetteName, DlssConfig.Loc("Vignette", "Виньетка"),
-                VignetteLabels, (int)cfg.Vignette, OnVignette, out vignette);
+                FillVignetteLabels(), (int)cfg.Vignette, OnVignetteAction, out vignette);
             after = Picker(panel, after, ShadowName, DlssConfig.Loc("Shadow resolution", "Разрешение теней"),
-                ShadowLabels, (int)cfg.ShadowResolution, OnShadow, out shadow);
+                FillShadowLabels(), (int)cfg.ShadowResolution, OnShadowAction, out shadow);
             after = Picker(panel, after, AnisoName, DlssConfig.Loc("Anisotropic filtering", "Анизотропная фильтрация"),
-                AnisoLabels, (int)cfg.Anisotropic, OnAniso, out aniso);
+                FillAnisoLabels(), (int)cfg.Anisotropic, OnAnisoAction, out aniso);
             after = BuildLodSlider(panel, after, cfg);
             Sync();
             return after;
@@ -138,9 +165,9 @@ namespace Renderforge
             lod.minValue = 0;
             lod.maxValue = 31;                       // 0 = Vanilla, 1..31 = 1.0 .. 4.0 in 0.1 steps
             lod.SetValueWithoutNotify(PosFromBias(cfg.LodBias));
-            ShowLod(cfg.LodBias);
+            ShowLod(cfg.LodBias, updateTip: true);
             lod.onValueChanged.RemoveAllListeners();
-            lod.onValueChanged.AddListener(OnLod);
+            lod.onValueChanged.AddListener(OnLodAction);
             return row;
         }
 
@@ -163,17 +190,17 @@ namespace Renderforge
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg == null) return;
-            Show(vignette, VignetteLabels, (int)cfg.Vignette, OnVignette, DlssConfig.Loc(
+            Show(vignette, FillVignetteLabels(), (int)cfg.Vignette, OnVignetteAction, DlssConfig.Loc(
                 "Vanilla keeps the game's own vignette; Off removes the darkened frame edges.",
                 "«Как в игре» сохраняет виньетку игры; «Выкл» убирает затемнение по краям кадра.") + Currently(VignetteLive));
-            Show(shadow, ShadowLabels, (int)cfg.ShadowResolution, OnShadow, DlssConfig.Loc(
+            Show(shadow, FillShadowLabels(), (int)cfg.ShadowResolution, OnShadowAction, DlssConfig.Loc(
                 "Vanilla keeps the graphics preset's value; Very High raises the shadow map size.",
                 "«Как в игре» — значение выбранного пресета; «Очень высокое» увеличивает размер карты теней.") + Currently(ShadowLive));
-            Show(aniso, AnisoLabels, (int)cfg.Anisotropic, OnAniso, DlssConfig.Loc(
+            Show(aniso, FillAnisoLabels(), (int)cfg.Anisotropic, OnAnisoAction, DlssConfig.Loc(
                 "Vanilla leaves per-texture filtering alone; 16x forces 16 samples on every texture.",
                 "«Как в игре» ничего не меняет; «16x» включает 16 выборок для всех текстур.") + Currently(AnisoLive));
             if (lod != null) lod.SetValueWithoutNotify(PosFromBias(cfg.LodBias));
-            ShowLod(cfg.LodBias);
+            ShowLod(cfg.LodBias, updateTip: true);
         }
 
         /// <summary>Label AND CurrentIndex (Pickers.ReInit), so a config change from PPCLI/console cannot leave a stale index.</summary>
@@ -187,12 +214,12 @@ namespace Renderforge
             GraphicsPanel.Tip(row.CentralButton.gameObject, tip);
         }
 
-        private static void ShowLod(float bias)
+        private static void ShowLod(float bias, bool updateTip)
         {
             if (lodValue == null) return;
             GraphicsPanel.SetRaw(lodValue.GetComponent<Localize>(), lodValue.GetComponent<Text>(),
                 bias > 0f ? bias.ToString("F1") : VanillaWith(LodLive));
-            if (lod != null) GraphicsPanel.Tip(lod.gameObject, DlssConfig.Loc(
+            if (updateTip && lod != null) GraphicsPanel.Tip(lod.gameObject, DlssConfig.Loc(
                 "0 = the graphics preset's own value (currently {0}). Higher keeps detailed models further away; below the preset's value = less detail.",
                 "0 = значение выбранного пресета (сейчас {0}). Выше — модели дольше остаются детальными вдали; ниже значения пресета — меньше деталей.").Replace("{0}", LodLive));
         }
@@ -200,9 +227,9 @@ namespace Renderforge
         internal static void Hide(Transform content)
         {
             if (content == null) return;
-            foreach (string name in new[] { VignetteName, ShadowName, AnisoName, LodName })
+            for (int i = 0; i < RowNames.Length; i++)
             {
-                var row = content.Find(name);
+                var row = content.Find(RowNames[i]);
                 if (row != null) row.gameObject.SetActive(false);
             }
         }
@@ -216,34 +243,70 @@ namespace Renderforge
             vignette = shadow = aniso = null; lod = null; lodValue = null; loggedError = false;
         }
 
-        private static void OnVignette(int index) => Change(cfg => cfg.Vignette = (VignetteMode)Mathf.Clamp(index, 0, 1));
-        private static void OnShadow(int index) => Change(cfg => cfg.ShadowResolution = (ShadowResolutionMode)Mathf.Clamp(index, 0, 1));
-        private static void OnAniso(int index) => Change(cfg => cfg.Anisotropic = (AnisotropicMode)Mathf.Clamp(index, 0, 1));
-
-        /// <summary>No snapping: every position is valid, so a decrement from position 1 (bias 1.0) reaches position 0 =
-        /// Vanilla instead of being bounced back up.</summary>
-        private static void OnLod(float raw)
-        {
-            float bias = BiasFromPos(Mathf.RoundToInt(raw));
-            Change(cfg => cfg.LodBias = bias);
-        }
-
-        private static void Change(Action<DlssConfig> edit)
+        private static void OnVignette(int index)
         {
             try
             {
                 var cfg = RenderforgeMod.Instance?.Cfg;
                 if (cfg == null) return;
-                edit(cfg);
-                QualityKnobs.ApplyAll();
-                RenderforgeMod.SaveConfig();
-                Sync();
+                cfg.Vignette = (VignetteMode)Mathf.Clamp(index, 0, 1);
+                CommitAll();
             }
-            catch (Exception ex)
+            catch (Exception ex) { LogChangeError(ex); }
+        }
+
+        private static void OnShadow(int index)
+        {
+            try
             {
-                if (!loggedError) RenderforgeMod.Instance?.Logger.LogError("Renderforge quality row change failed: " + ex);
-                loggedError = true;
+                var cfg = RenderforgeMod.Instance?.Cfg;
+                if (cfg == null) return;
+                cfg.ShadowResolution = (ShadowResolutionMode)Mathf.Clamp(index, 0, 1);
+                CommitAll();
             }
+            catch (Exception ex) { LogChangeError(ex); }
+        }
+
+        private static void OnAniso(int index)
+        {
+            try
+            {
+                var cfg = RenderforgeMod.Instance?.Cfg;
+                if (cfg == null) return;
+                cfg.Anisotropic = (AnisotropicMode)Mathf.Clamp(index, 0, 1);
+                CommitAll();
+            }
+            catch (Exception ex) { LogChangeError(ex); }
+        }
+
+        /// <summary>No snapping: every position is valid, so a decrement from position 1 (bias 1.0) reaches position 0 =
+        /// Vanilla instead of being bounced back up.</summary>
+        private static void OnLod(float raw)
+        {
+            try
+            {
+                var cfg = RenderforgeMod.Instance?.Cfg;
+                if (cfg == null) return;
+                float bias = BiasFromPos(Mathf.RoundToInt(raw));
+                cfg.LodBias = bias;
+                QualityKnobs.ApplyScalars();
+                RenderforgeMod.SaveConfig();
+                ShowLod(bias, updateTip: false);
+            }
+            catch (Exception ex) { LogChangeError(ex); }
+        }
+
+        private static void CommitAll()
+        {
+            QualityKnobs.ApplyAll();
+            RenderforgeMod.SaveConfig();
+            Sync();
+        }
+
+        private static void LogChangeError(Exception ex)
+        {
+            if (!loggedError) RenderforgeMod.Instance?.Logger.LogError("Renderforge quality row change failed: " + ex);
+            loggedError = true;
         }
     }
 }

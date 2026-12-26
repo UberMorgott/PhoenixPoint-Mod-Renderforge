@@ -254,10 +254,7 @@ namespace Renderforge
             catch (Exception ex) { loadFailed = true; table = null; log?.Invoke("strings.csv parse failed - EN/RU fallback: " + ex.Message); }
         }
 
-        internal static T ValidEnum<T>(T value, T fallback) where T : struct
-        {
-            return Enum.IsDefined(typeof(T), value) ? value : fallback;
-        }
+        private static readonly Predicate<ModConfigField> IsHiddenField = field => HiddenFromModSettings.Contains(field.ID);
 
         internal static int ClampIndex(int index, int length, int fallback = 0)
         {
@@ -269,14 +266,14 @@ namespace Renderforge
         /// values never throw IndexOutOfRangeException in UI pickers or sliders.</summary>
         internal void Normalize()
         {
-            Mode = ValidEnum(Mode, RenderforgeMode.Auto);
+            Mode = Mode >= RenderforgeMode.Off && Mode <= RenderforgeMode.UltraQualityPlus ? Mode : RenderforgeMode.Auto;
             Sharpness = Mathf.Clamp(Sharpness, 0, 100);
-            Lut = ValidEnum(Lut, LutPreset.Off);
+            Lut = Lut >= LutPreset.Off && Lut <= LutPreset.VintageSepia ? Lut : LutPreset.Off;
             LutStrength = Mathf.Clamp(LutStrength, 0, 100);
-            SceneStyle = ValidEnum(SceneStyle, SceneStyle.Off);
+            SceneStyle = SceneStyle >= SceneStyle.Off && SceneStyle <= SceneStyle.PixelArt ? SceneStyle : SceneStyle.Off;
             SceneStyleStrength = Mathf.Clamp(SceneStyleStrength, 0, 100);
             PixelSize = Mathf.Clamp(PixelSize, 2, 16);
-            ColorVision = ValidEnum(ColorVision, ColorVisionMode.None);
+            ColorVision = ColorVision >= ColorVisionMode.None && ColorVision <= ColorVisionMode.Tritanopia ? ColorVision : ColorVisionMode.None;
             Exposure = Mathf.Clamp(Exposure, -40, 40);
             LevelsBlack = Mathf.Clamp(LevelsBlack, 0, 40);
             LevelsWhite = Mathf.Clamp(LevelsWhite, 215, 255);
@@ -285,16 +282,16 @@ namespace Renderforge
             Clarity = Mathf.Clamp(Clarity, 0, 100);
             Vibrance = Mathf.Clamp(Vibrance, -100, 100);
             Saturation = Mathf.Clamp(Saturation, 0, 200);
-            OverlayPosition = ValidEnum(OverlayPosition, OverlayCorner.TopCenter);
+            OverlayPosition = OverlayPosition >= OverlayCorner.TopLeft && OverlayPosition <= OverlayCorner.BottomCenter ? OverlayPosition : OverlayCorner.TopCenter;
             OverlayScale = float.IsNaN(OverlayScale) || float.IsInfinity(OverlayScale) ? 1.0f : Mathf.Clamp(OverlayScale, 0.5f, 3.0f);
             FrameRateLimit = Mathf.Clamp(FrameRateLimit, 30, 300);
-            Renderer = ValidEnum(Renderer, RendererMode.Auto);
-            Upscaler = ValidEnum(Upscaler, UpscalerKind.Auto);
-            DlssModel = ValidEnum(DlssModel, DlssModel.Auto);
-            FrameGen = ValidEnum(FrameGen, FrameGenMode.Off);
-            Vignette = ValidEnum(Vignette, VignetteMode.Vanilla);
-            ShadowResolution = ValidEnum(ShadowResolution, ShadowResolutionMode.Vanilla);
-            Anisotropic = ValidEnum(Anisotropic, AnisotropicMode.Vanilla);
+            Renderer = Renderer >= RendererMode.Auto && Renderer <= RendererMode.DirectX12 ? Renderer : RendererMode.Auto;
+            Upscaler = Upscaler >= UpscalerKind.Off && Upscaler <= UpscalerKind.XeSS ? Upscaler : UpscalerKind.Auto;
+            DlssModel = DlssModel >= DlssModel.Auto && DlssModel <= DlssModel.F ? DlssModel : DlssModel.Auto;
+            FrameGen = FrameGen >= FrameGenMode.Off && FrameGen <= FrameGenMode.X4 ? FrameGen : FrameGenMode.Off;
+            Vignette = Vignette >= VignetteMode.Vanilla && Vignette <= VignetteMode.Off ? Vignette : VignetteMode.Vanilla;
+            ShadowResolution = ShadowResolution >= ShadowResolutionMode.Vanilla && ShadowResolution <= ShadowResolutionMode.VeryHigh ? ShadowResolution : ShadowResolutionMode.Vanilla;
+            Anisotropic = Anisotropic >= AnisotropicMode.Vanilla && Anisotropic <= AnisotropicMode.Force16 ? Anisotropic : AnisotropicMode.Vanilla;
             LodBias = !float.IsNaN(LodBias) && !float.IsInfinity(LodBias) && LodBias > 0f ? Mathf.Clamp(LodBias, 1f, 4f) : 0f;
         }
 
@@ -316,9 +313,11 @@ namespace Renderforge
         public override List<ModConfigField> GetConfigFields()
         {
             List<ModConfigField> fields = base.GetConfigFields();
-            if (ModSettingsFilter.Building) fields.RemoveAll(field => HiddenFromModSettings.Contains(field.ID));
-            foreach (ModConfigField field in fields)
+            if (!ModSettingsFilter.Building) return fields;
+            fields.RemoveAll(IsHiddenField);
+            for (int i = 0; i < fields.Count; i++)
             {
+                ModConfigField field = fields[i];
                 if (!Ru.TryGetValue(field.ID, out var ru)) continue;
                 var en = field.GetText; var enDesc = field.GetDescription;   // the [ConfigField] delegates
                 field.GetText = () => Loc(en?.Invoke(), ru[0]);

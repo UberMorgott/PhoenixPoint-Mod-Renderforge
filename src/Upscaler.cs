@@ -70,6 +70,9 @@ namespace Renderforge
             PostCarrier = UpscalerKind.Off;
             tried = 0;
             InvalidateRunningName();
+            cachedQualityLabels = null;
+            cachedQualityLang = null;
+            cachedQualityKind = (UpscalerKind)(-1);
             fsrDlls = xessDll = ngxDll = fsrFgDll = xessFgDlls = slDlls = 0;
         }
 
@@ -94,6 +97,10 @@ namespace Renderforge
         /// <summary>The feature the quality row and the overlay should ask Availability about.</summary>
         internal static Feature ActiveFeature { get { return FeatureOf(Resolve(Wanted)); } }
 
+        private static string cachedQualityLang;
+        private static UpscalerKind cachedQualityKind = (UpscalerKind)(-1);
+        private static string[] cachedQualityLabels;
+
         /// <summary>Quality-row labels. Index order is RenderforgeMode: Off, Auto, then the ratios. FSR and XeSS call
         /// the 1.0x ratio "Native AA"; NVIDIA calls it "DLAA" (super-resolution-ml.md:59). XeSS alone appends its
         /// Ultra Quality (1.5x) and Ultra Quality Plus (1.3x) presets (XESS_QUALITY_SETTING_ULTRA_QUALITY[_PLUS]).</summary>
@@ -102,15 +109,32 @@ namespace Renderforge
             get
             {
                 UpscalerKind k = Resolve(Wanted);
+                string lang = DlssConfig.Language;
+                if (cachedQualityLabels != null && cachedQualityKind == k && string.Equals(cachedQualityLang, lang, System.StringComparison.Ordinal))
+                    return cachedQualityLabels;
+                cachedQualityLang = lang;
+                cachedQualityKind = k;
                 string native = k == UpscalerKind.DLSS ? "DLAA" : DlssConfig.Loc("Native AA", null);
-                var common = new[] { DlssConfig.Loc("Off", "Выкл"), DlssConfig.Loc("Auto", "Авто"), native, DlssConfig.Loc("Quality", null),
-                                     DlssConfig.Loc("Balanced", null), DlssConfig.Loc("Performance", null), DlssConfig.Loc("Ultra Performance", null) };
-                if (k != UpscalerKind.XeSS) return common;
-                var all = new string[common.Length + 2];
-                common.CopyTo(all, 0);
-                all[common.Length] = DlssConfig.Loc("Ultra Quality", null);
-                all[common.Length + 1] = DlssConfig.Loc("Ultra Quality Plus", null);
-                return all;
+                if (k == UpscalerKind.XeSS)
+                {
+                    cachedQualityLabels = new[]
+                    {
+                        DlssConfig.Loc("Off", "Выкл"), DlssConfig.Loc("Auto", "Авто"), native,
+                        DlssConfig.Loc("Quality", null), DlssConfig.Loc("Balanced", null),
+                        DlssConfig.Loc("Performance", null), DlssConfig.Loc("Ultra Performance", null),
+                        DlssConfig.Loc("Ultra Quality", null), DlssConfig.Loc("Ultra Quality Plus", null)
+                    };
+                }
+                else
+                {
+                    cachedQualityLabels = new[]
+                    {
+                        DlssConfig.Loc("Off", "Выкл"), DlssConfig.Loc("Auto", "Авто"), native,
+                        DlssConfig.Loc("Quality", null), DlssConfig.Loc("Balanced", null),
+                        DlssConfig.Loc("Performance", null), DlssConfig.Loc("Ultra Performance", null)
+                    };
+                }
+                return cachedQualityLabels;
             }
         }
 

@@ -9,11 +9,13 @@ using Base.Cameras;
 using Base.UI;
 using Base.Utils;
 using HarmonyLib;
+using PhoenixPoint.Common.Entities.Characters;
 using PhoenixPoint.Common.Utils;
 using PhoenixPoint.Tactical;
 using PhoenixPoint.Tactical.Cameras;
 using PhoenixPoint.Tactical.Entities;
 using PhoenixPoint.Tactical.Entities.Abilities;
+using PhoenixPoint.Tactical.Entities.Equipments;
 using PhoenixPoint.Tactical.Entities.Weapons;
 using PhoenixPoint.Tactical.Levels;
 using PhoenixPoint.Tactical.View;
@@ -62,8 +64,11 @@ namespace Renderforge
             _destructRenderersScratch.Clear();
             _hitCollidersScratch.Clear();
             _hitBuildingsScratch.Clear();
-            if (_sortedHitsScratch.Length > 0)
-                Array.Clear(_sortedHitsScratch, 0, _sortedHitsScratch.Length);
+            _sortedHitsScratch.Clear();
+            Array.Clear(_raycastBuf1, 0, _raycastBuf1.Length);
+            Array.Clear(_raycastBuf2, 0, _raycastBuf2.Length);
+            _cachedMoForMap = null;
+            _cachedMoMap = null;
             _inMapObstructionsTick = false;
 
             // #6 TacticalGroundMarkers dirty table
@@ -72,7 +77,7 @@ namespace Renderforge
             // #9 Fracture pools
             _fractureResult.Clear();
             _fractureTriList.Clear();
-            _fractureTriBufs.Clear();
+            _fractureTriBuf = Array.Empty<int>();
             _fractureMaskPool.Clear();
             _fractureMasksInUse.Clear();
             ReleaseFractureSiteMap();
@@ -102,6 +107,7 @@ namespace Renderforge
         private delegate bool GetNamedLevelFn(Transform building, ObstructFader elementFader, out int parsedLevel, out Transform levelGroup);
         private delegate bool IsAboveParamFn(MapObstructions inst, Renderer r, float floorY, out float distToFloor);
         private delegate bool GetFaderFn(Component c, out ObstructFader of);
+        private delegate bool GetFaderFromRendererCacheFn(int r, out ObstructFader of);
         private delegate bool GetBuildingFn(MapObstructions inst, ObstructFader of, out Transform building, bool triggerVizGroupUpdate);
 
         private struct IndexedHit
@@ -110,16 +116,13 @@ namespace Renderforge
             internal int Index;
         }
 
-        private sealed class IndexedHitDistanceComparer : IComparer<IndexedHit>
-        {
-            public int Compare(IndexedHit x, IndexedHit y)
-            {
-                int cmp = x.Hit.distance.CompareTo(y.Hit.distance);
-                return cmp != 0 ? cmp : x.Index.CompareTo(y.Index);
-            }
-        }
+        private static readonly Comparison<IndexedHit> HitDistanceComparison = CompareIndexedHits;
 
-        private static readonly IndexedHitDistanceComparer HitDistanceComparer = new IndexedHitDistanceComparer();
+        private static int CompareIndexedHits(IndexedHit x, IndexedHit y)
+        {
+            int cmp = x.Hit.distance.CompareTo(y.Hit.distance);
+            return cmp != 0 ? cmp : x.Index.CompareTo(y.Index);
+        }
 
         private static bool _moInitDone;
         private static bool _moReady;
@@ -149,6 +152,7 @@ namespace Renderforge
         private static GetNamedLevelFn _moGetNamedLevelAndLevelGroupCached;
         private static IsAboveParamFn _moIsAboveParam;
         private static GetFaderFn _moGetFaderFromComponentSlow;
+        private static GetFaderFromRendererCacheFn _moGetFaderFromRendererCache;
         private static Func<Renderer, ObstructFader, bool> _moIsHideableTree;
         private static Func<MapObstructions, ObstructFader, float, bool> _moHideSingleObstructOnTargetFloor;
         private static Func<MapObstructions, GameObject, Renderer, bool> _moCanBeIncludedInVizGroup;
@@ -167,7 +171,11 @@ namespace Renderforge
         private static readonly List<Renderer> _destructRenderersScratch = new List<Renderer>(16);
         private static readonly HashSet<Collider> _hitCollidersScratch = new HashSet<Collider>();
         private static readonly HashSet<Transform> _hitBuildingsScratch = new HashSet<Transform>();
-        private static IndexedHit[] _sortedHitsScratch = Array.Empty<IndexedHit>();
+        private static readonly List<IndexedHit> _sortedHitsScratch = new List<IndexedHit>(64);
+        private static RaycastHit[] _raycastBuf1 = new RaycastHit[128];
+        private static RaycastHit[] _raycastBuf2 = new RaycastHit[128];
+        private static MapObstructions _cachedMoForMap;
+        private static TacticalMap _cachedMoMap;
         private static bool _inMapObstructionsTick;
 
         private static T BindDelegate<T>(MethodInfo mi) where T : class
@@ -240,6 +248,8 @@ namespace Renderforge
                 AccessTools.Method(t, "IsAboveParam", new[] { typeof(Renderer), typeof(float), typeof(float).MakeByRefType() }));
             _moGetFaderFromComponentSlow = BindDelegate<GetFaderFn>(
                 AccessTools.Method(t, "GetFaderFromComponentSlow", new[] { typeof(Component), typeof(ObstructFader).MakeByRefType() }));
+            _moGetFaderFromRendererCache = BindDelegate<GetFaderFromRendererCacheFn>(
+                AccessTools.Method(t, "GetFaderFromRendererCache", new[] { typeof(int), typeof(ObstructFader).MakeByRefType() }));
             _moIsHideableTree = BindDelegate<Func<Renderer, ObstructFader, bool>>(
                 AccessTools.Method(t, "IsHideableTree", new[] { typeof(Renderer), typeof(ObstructFader) }));
             _moHideSingleObstructOnTargetFloor = BindDelegate<Func<MapObstructions, ObstructFader, float, bool>>(
@@ -363,28 +373,37 @@ namespace Renderforge
                     Vector3 eye = camMgr.Camera.transform.position;
                     RaycastHit[] array;
                     RaycastHit[] array2;
+                    int count1;
+                    int count2;
                     if (currentFaction.IsControlledByPlayer
                         && currentState != null
                         && _uiStateCharSelectedType != null
                         && _uiStateCharSelectedType.IsInstanceOfType(currentState)
                         && (camMgr.CenterWorldPos - camMgr.CursorWorldPos).sqrMagnitude > 0.0001f)
                     {
-                        array2 = _moGetAllToward(inst, eye, camMgr.CursorWorldPos);
-                        array = MapObstructions.HideWallsAtCenter
-                            ? _moGetAllToward(inst, eye, camMgr.CenterWorldPos)
-                            : array2;
+                        array2 = GetAllTowardFast(inst, eye, camMgr.CursorWorldPos, ref _raycastBuf2, out count2);
+                        if (MapObstructions.HideWallsAtCenter)
+                        {
+                            array = GetAllTowardFast(inst, eye, camMgr.CenterWorldPos, ref _raycastBuf1, out count1);
+                        }
+                        else
+                        {
+                            array = array2;
+                            count1 = count2;
+                        }
                     }
                     else
                     {
-                        array2 = array = _moGetAllToward(inst, eye, camMgr.CenterWorldPos);
+                        array2 = array = GetAllTowardFast(inst, eye, camMgr.CenterWorldPos, ref _raycastBuf1, out count1);
+                        count2 = count1;
                     }
 
                     bool anyWallsHidden = false;
                     if (!MapObstructions.SkipWallsHiding && currentFaction.IsControlledByPlayer)
                     {
-                        if (FadeoutWallsForHitsFast(inst, camMgr.Camera, array, floorY))
+                        if (FadeoutWallsForHitsFast(inst, camMgr.Camera, array, count1, floorY))
                             anyWallsHidden = true;
-                        if (!ReferenceEquals(array, array2) && FadeoutWallsForHitsFast(inst, camMgr.Camera, array2, floorY))
+                        if (!ReferenceEquals(array, array2) && FadeoutWallsForHitsFast(inst, camMgr.Camera, array2, count2, floorY))
                             anyWallsHidden = true;
                     }
 
@@ -407,14 +426,14 @@ namespace Renderforge
                             _hitBuildingsScratch.Clear();
                             try
                             {
-                                for (int i = 0; i < array.Length; i++)
+                                for (int i = 0; i < count1; i++)
                                     _hitCollidersScratch.Add(array[i].collider);
                                 if (!ReferenceEquals(array, array2))
                                 {
-                                    for (int i = 0; i < array2.Length; i++)
+                                    for (int i = 0; i < count2; i++)
                                         _hitCollidersScratch.Add(array2[i].collider);
                                 }
-                                _moGetBuildingsFromHits(inst, _hitCollidersScratch, _hitBuildingsScratch);
+                                GetBuildingsFromHitsFast(inst, _hitCollidersScratch, _hitBuildingsScratch);
                                 foreach (Transform b in _hitBuildingsScratch)
                                     HideUpperFloorsFast(inst, floorY, b);
                             }
@@ -441,13 +460,91 @@ namespace Renderforge
             }
         }
 
+        private static RaycastHit[] GetAllTowardFast(MapObstructions inst, Vector3 eye, Vector3 lookat, ref RaycastHit[] buf, out int count)
+        {
+            if (!ReferenceEquals(inst, _cachedMoForMap) || !_cachedMoMap)
+            {
+                _cachedMoForMap = inst;
+                _cachedMoMap = inst.GetComponent<TacticalMap>();
+            }
+            if (!_cachedMoMap)
+            {
+                RaycastHit[] fallback = _moGetAllToward(inst, eye, lookat);
+                count = fallback != null ? fallback.Length : 0;
+                return fallback;
+            }
+
+            Bounds bounds = _cachedMoMap.Bounds;
+            bounds.Expand(-0.5f);
+            lookat = new Vector3(
+                Mathf.Clamp(lookat.x, bounds.min.x, bounds.max.x),
+                lookat.y,
+                Mathf.Clamp(lookat.z, bounds.min.z, bounds.max.z));
+            Vector3 dir = (lookat - eye).normalized;
+            int mask = UnityLayers.BlockingAll | UnityLayers.SeeThroughPass;
+            count = Physics.RaycastNonAlloc(eye, dir, buf, 60f, mask, QueryTriggerInteraction.Collide);
+            if (count >= buf.Length)
+            {
+                // Buffer filled: grow for subsequent calls and fall back to RaycastAll once so no hits are truncated.
+                int newLen = buf.Length < 1024 ? buf.Length * 2 : buf.Length + 256;
+                buf = new RaycastHit[newLen];
+                RaycastHit[] full = Physics.RaycastAll(eye, dir, 60f, mask, QueryTriggerInteraction.Collide);
+                count = full.Length;
+                return full;
+            }
+            return buf;
+        }
+
+        private static void GetBuildingsFromHitsFast(MapObstructions inst, HashSet<Collider> colliders, HashSet<Transform> ioBuildings)
+        {
+            if (_moGetFaderFromRendererCache == null)
+            {
+                _moGetBuildingsFromHits(inst, colliders, ioBuildings);
+                return;
+            }
+            foreach (Collider collider in colliders)
+            {
+                Renderer r;
+                ObstructFader of;
+                Transform building;
+                if (MapObstructions.GetValidRenderer(collider, out r)
+                    && _moGetFaderFromRendererCache(r.GetHashCode(), out of)
+                    && _moGetBuildingFromChildCached(inst, of, out building, true))
+                {
+                    ioBuildings.Add(building);
+                }
+            }
+        }
+
         private static void HideActorsFast(MapObstructions inst, IEnumerable<TacticalActorBase> actors, float floorY)
         {
+            if (actors == null)
+                return;
             _actorsScratch.Clear();
             try
             {
-                foreach (TacticalActorBase actor in actors)
-                    _actorsScratch.Add(actor);
+                if (actors is List<TacticalActorBase> list)
+                {
+                    int n = list.Count;
+                    for (int i = 0; i < n; i++)
+                        _actorsScratch.Add(list[i]);
+                }
+                else if (actors is IList<TacticalActorBase> ilist)
+                {
+                    int n = ilist.Count;
+                    for (int i = 0; i < n; i++)
+                        _actorsScratch.Add(ilist[i]);
+                }
+                else if (actors is HashSet<TacticalActorBase> set)
+                {
+                    foreach (TacticalActorBase actor in set)
+                        _actorsScratch.Add(actor);
+                }
+                else
+                {
+                    foreach (TacticalActorBase actor in actors)
+                        _actorsScratch.Add(actor);
+                }
                 _moHideActorsOnUpperFloors(inst, _actorsScratch, floorY);
             }
             finally
@@ -586,29 +683,23 @@ namespace Renderforge
             _vizDict.Clear();
         }
 
-        private static bool FadeoutWallsForHitsFast(MapObstructions inst, Camera cam, RaycastHit[] hits, float floorY)
+        private static bool FadeoutWallsForHitsFast(MapObstructions inst, Camera cam, RaycastHit[] hits, int hitCount, float floorY)
         {
             _moFadeoutCalls++;
-            if (hits == null || hits.Length == 0)
+            if (hits == null || hitCount <= 0)
             {
                 _moOverlapSkipped++;
                 return false;
             }
 
-            int hitCount = hits.Length;
-            if (_sortedHitsScratch.Length < hitCount)
-                _sortedHitsScratch = new IndexedHit[Math.Max(hitCount, 32)];
-
             bool result = false;
+            _sortedHitsScratch.Clear();
             try
             {
                 for (int i = 0; i < hitCount; i++)
-                {
-                    _sortedHitsScratch[i].Hit = hits[i];
-                    _sortedHitsScratch[i].Index = i;
-                }
+                    _sortedHitsScratch.Add(new IndexedHit { Hit = hits[i], Index = i });
                 if (hitCount > 1)
-                    Array.Sort(_sortedHitsScratch, 0, hitCount, HitDistanceComparer);
+                    _sortedHitsScratch.Sort(HitDistanceComparison);
 
                 for (int i = 0; i < hitCount; i++)
                 {
@@ -711,8 +802,7 @@ namespace Renderforge
             }
             finally
             {
-                if (hitCount > 0)
-                    Array.Clear(_sortedHitsScratch, 0, hitCount);
+                _sortedHitsScratch.Clear();
                 _vizBoxesScratch.Clear();
                 _vizGroupBoxesTmp.Clear();
                 _destructRenderersScratch.Clear();
@@ -857,7 +947,7 @@ namespace Renderforge
 
         private static readonly List<Transform> _fractureResult = new List<Transform>(32);
         private static readonly List<int> _fractureTriList = new List<int>(4096);
-        private static readonly Dictionary<int, int[]> _fractureTriBufs = new Dictionary<int, int[]>(16);
+        private static int[] _fractureTriBuf = Array.Empty<int>();
         private static readonly List<byte[]> _fractureMaskPool = new List<byte[]>(64);
         private static readonly List<byte[]> _fractureMasksInUse = new List<byte[]>(64);
         private static readonly Dictionary<int, Dictionary<MeshFilter, FastChunk>> _fractureSiteMap =
@@ -1004,20 +1094,6 @@ namespace Renderforge
             il.Emit(OpCodes.Ldloca_S, srcLoc);
             il.Emit(OpCodes.Ldfld, srcField);
             il.Emit(OpCodes.Stfld, dstField);
-        }
-
-        private static int[] GetExactTriBuffer(int len)
-        {
-            int[] buf;
-            if (_fractureTriBufs.TryGetValue(len, out buf))
-            {
-                _fractureTriBufHits++;
-                return buf;
-            }
-            buf = new int[len];
-            if (_fractureTriBufs.Count < 16)
-                _fractureTriBufs[len] = buf;
-            return buf;
         }
 
         private static byte[] RentTriMask(int triCount)
@@ -1176,7 +1252,12 @@ namespace Renderforge
                             byte[] triMask = chunk.TriMasks[j];
                             key.sharedMesh.GetTriangles(_fractureTriList, j);
                             int count = _fractureTriList.Count;
-                            int[] array = GetExactTriBuffer(count * 2);
+                            int needed = count * 2;
+                            if (_fractureTriBuf.Length < needed)
+                                _fractureTriBuf = new int[Math.Max(needed, 4096)];
+                            else
+                                _fractureTriBufHits++;
+                            int[] array = _fractureTriBuf;
                             _fractureTriList.CopyTo(array, 0);
                             for (int k = 0, t = 0; k < count; k += 3, t++)
                             {
@@ -1193,7 +1274,7 @@ namespace Renderforge
                                 array[num2 + 1] = array[l + 2];
                                 array[num2 + 2] = array[l + 1];
                             }
-                            mesh.SetTriangles(array, j);
+                            mesh.SetTriangles(array, 0, needed, j, true, 0);
                         }
                         _fractureResult.Add(chunk.BodyTransform);
                     }
@@ -1224,6 +1305,7 @@ namespace Renderforge
         private static bool _fovReady;
         private static AccessTools.FieldRef<UIStateFreeCam, TacticalActor> _freeCamControlledActorRef;
         private static AccessTools.FieldRef<UIStateShoot, TacticalAbility> _shootStateAbilityRef;
+        private static AccessTools.FieldRef<CharacterBodyState, HashSet<ItemSlot>> _bodyHealthSlotsRef;
 
         internal static bool InitFreeAimFovBridge()
         {
@@ -1233,10 +1315,22 @@ namespace Renderforge
 
             _freeCamControlledActorRef = BindFieldRef<UIStateFreeCam, TacticalActor>("_controlledActor");
             _shootStateAbilityRef = BindFieldRef<UIStateShoot, TacticalAbility>("_ability");
+            _bodyHealthSlotsRef = BindFieldRef<CharacterBodyState, HashSet<ItemSlot>>("_healthSlots");
             _fovReady = _freeCamControlledActorRef != null
                 && _shootStateAbilityRef != null
                 && AccessTools.Method(typeof(UIStateFreeCam), "GetVerticalFOVNeededForActor", new[] { typeof(Vector3), typeof(TacticalActorBase) }) != null;
             return _fovReady;
+        }
+
+        private static void ConsiderAimPoint(Transform aimPoint, ref bool hasAny, ref Vector3 bestPos)
+        {
+            Vector3 pos = aimPoint.position;
+            // >= preserves OrderBy(v => v.y).Last() stable tie-break; NaN check matches float.CompareTo.
+            if (!hasAny || pos.y >= bestPos.y || float.IsNaN(bestPos.y))
+            {
+                bestPos = pos;
+                hasAny = true;
+            }
         }
 
         internal static bool GetVerticalFovPrefix(UIStateFreeCam inst, Vector3 viewPoint, TacticalActorBase targetActor, ref float __result)
@@ -1247,15 +1341,28 @@ namespace Renderforge
             _freeAimFovCalls++;
             bool hasAny = false;
             Vector3 bestPos = default(Vector3);
-            foreach (Transform aimPoint in targetActor.GetAimPoints())
+            Type actorType = targetActor.GetType();
+            if (actorType == typeof(TacticalActor) && _bodyHealthSlotsRef != null)
             {
-                Vector3 pos = aimPoint.position;
-                // >= preserves OrderBy(v => v.y).Last() stable tie-break; NaN check matches float.CompareTo.
-                if (!hasAny || pos.y >= bestPos.y || float.IsNaN(bestPos.y))
+                CharacterBodyState body = ((TacticalActor)targetActor).BodyState;
+                HashSet<ItemSlot> slots = body != null ? _bodyHealthSlotsRef(body) : null;
+                if (slots != null)
                 {
-                    bestPos = pos;
-                    hasAny = true;
+                    foreach (ItemSlot slot in slots)
+                    {
+                        if (slot.HasAttachedAddons)
+                            ConsiderAimPoint(slot.GetAimPoint(), ref hasAny, ref bestPos);
+                    }
                 }
+            }
+            else if (actorType == typeof(TacticalActorBase))
+            {
+                ConsiderAimPoint(targetActor.GetAimPoint(), ref hasAny, ref bestPos);
+            }
+            else
+            {
+                foreach (Transform aimPoint in targetActor.GetAimPoints())
+                    ConsiderAimPoint(aimPoint, ref hasAny, ref bestPos);
             }
             if (!hasAny)
                 throw new InvalidOperationException("Sequence contains no elements");

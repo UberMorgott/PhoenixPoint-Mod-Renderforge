@@ -30,26 +30,69 @@ namespace Renderforge
         private static int pendingUpscaler, pendingModel, pendingFrameGen;
         private static Action onChanged;
 
-        private static string[] RendererLabels
+        private static readonly Action<int> OnRendererAction = OnRenderer;
+        private static readonly Action<int> OnUpscalerAction = OnUpscaler;
+        private static readonly Action<int> OnModelAction = OnModel;
+        private static readonly Action<int> OnFrameGenAction = OnFrameGen;
+        private static readonly Action ShowRendererAction = ShowRenderer;
+
+        private static string cachedLabelsLang;
+        private static string[] rendererLabels, upscalerLabels, modelLabels, frameGenLabels;
+
+        private static void EnsureLabels()
         {
-            get { return new[] { "DirectX 11", DlssConfig.Loc("DirectX 12 (experimental)", "DirectX 12 (экспериментально)") }; }
+            string lang = DlssConfig.Language;
+            if (rendererLabels != null && string.Equals(cachedLabelsLang, lang, StringComparison.Ordinal)) return;
+            cachedLabelsLang = lang;
+            rendererLabels = new[] { "DirectX 11", DlssConfig.Loc("DirectX 12 (experimental)", "DirectX 12 (экспериментально)") };
+            // Index == UpscalerKind (declared Off, Auto, DLSS, FSR, XeSS).
+            upscalerLabels = new[] { DlssConfig.Loc("Off", "Выкл"), DlssConfig.Loc("Auto", "Авто"), "DLSS", "FSR", "XeSS" };
+            // Index == DlssModel (declared Auto, K, J, M, L, E, F).
+            modelLabels = new[] { DlssConfig.Loc("Auto", "Авто"), "K", "J", "M", "L", "E (CNN)", "F (CNN)" };
+            frameGenLabels = new[] { DlssConfig.Loc("Off", "Выкл"), "2x", "3x", "4x" };
         }
 
-        // Index == UpscalerKind (declared Off, Auto, DLSS, FSR, XeSS).
-        private static string[] UpscalerLabels
+        private static string[] RendererLabels { get { EnsureLabels(); return rendererLabels; } }
+        private static string[] UpscalerLabels { get { EnsureLabels(); return upscalerLabels; } }
+        private static string[] ModelLabels { get { EnsureLabels(); return modelLabels; } }
+        private static string[] FrameGenLabels { get { EnsureLabels(); return frameGenLabels; } }
+
+        private static string UpscalerNameOf(UpscalerKind k)
         {
-            get { return new[] { DlssConfig.Loc("Off", "Выкл"), DlssConfig.Loc("Auto", "Авто"), "DLSS", "FSR", "XeSS" }; }
+            switch (k)
+            {
+                case UpscalerKind.Off: return "Off";
+                case UpscalerKind.Auto: return "Auto";
+                case UpscalerKind.DLSS: return "DLSS";
+                case UpscalerKind.FSR: return "FSR";
+                case UpscalerKind.XeSS: return "XeSS";
+                default: return "Auto";
+            }
         }
 
-        // Index == DlssModel (declared Auto, K, J, M, L, E, F).
-        private static string[] ModelLabels
+        private static string ModelNameOf(DlssModel m)
         {
-            get { return new[] { DlssConfig.Loc("Auto", "Авто"), "K", "J", "M", "L", "E (CNN)", "F (CNN)" }; }
+            switch (m)
+            {
+                case DlssModel.K: return "K";
+                case DlssModel.J: return "J";
+                case DlssModel.M: return "M";
+                case DlssModel.L: return "L";
+                case DlssModel.E: return "E";
+                case DlssModel.F: return "F";
+                default: return "Auto";
+            }
         }
 
-        private static string[] FrameGenLabels
+        private static string FrameGenNameOf(FrameGenMode m)
         {
-            get { return new[] { DlssConfig.Loc("Off", "Выкл"), "2x", "3x", "4x" }; }
+            switch (m)
+            {
+                case FrameGenMode.X2: return "X2";
+                case FrameGenMode.X3: return "X3";
+                case FrameGenMode.X4: return "X4";
+                default: return "Off";
+            }
         }
 
         private static UpscalerKind UpscalerAt(int index)
@@ -65,23 +108,24 @@ namespace Renderforge
             onChanged = OnChangedField != null ? (Action)OnChangedField.GetValue(panel) : null;
 
             Reset();
+            EnsureLabels();
             renderer = Row(src, RendererName, DlssConfig.Loc("Renderer", "Рендерер"), src.transform.GetSiblingIndex() + 1);
-            renderer.Init(RendererLabels.Length, pendingRenderer == RendererMode.DirectX12 ? 1 : 0, OnRenderer);
+            renderer.Init(rendererLabels.Length, pendingRenderer == RendererMode.DirectX12 ? 1 : 0, OnRendererAction);
             ShowRenderer();
 
             pendingUpscaler = (int)UpscalerAt((int)cfg.Upscaler);
             upscaler = Row(src, UpscalerName, DlssConfig.Loc("Upscaler", "Апскейлер"), renderer.transform.GetSiblingIndex() + 1);
-            upscaler.Init(UpscalerLabels.Length, pendingUpscaler, OnUpscaler);
+            upscaler.Init(upscalerLabels.Length, pendingUpscaler, OnUpscalerAction);
             ShowUpscaler();
 
-            pendingModel = DlssConfig.ClampIndex((int)cfg.DlssModel, ModelLabels.Length, (int)DlssModel.Auto);
+            pendingModel = DlssConfig.ClampIndex((int)cfg.DlssModel, modelLabels.Length, (int)DlssModel.Auto);
             model = Row(src, ModelName, DlssConfig.Loc("DLSS model", "Модель DLSS"), upscaler.transform.GetSiblingIndex() + 1);
-            model.Init(ModelLabels.Length, pendingModel, OnModel);
+            model.Init(modelLabels.Length, pendingModel, OnModelAction);
             ShowModel();
 
-            pendingFrameGen = DlssConfig.ClampIndex((int)cfg.FrameGen, FrameGenLabels.Length, (int)FrameGenMode.Off);
+            pendingFrameGen = DlssConfig.ClampIndex((int)cfg.FrameGen, frameGenLabels.Length, (int)FrameGenMode.Off);
             frameGen = Row(src, FrameGenName, DlssConfig.Loc("Frame generation", "Генерация кадров"), model.transform.GetSiblingIndex() + 1);
-            frameGen.Init(FrameGenLabels.Length, pendingFrameGen, OnFrameGen);
+            frameGen.Init(frameGenLabels.Length, pendingFrameGen, OnFrameGenAction);
             ShowFrameGen();
 
             return frameGen.transform;
@@ -172,9 +216,9 @@ namespace Renderforge
             string reason = ask == UpscalerKind.Off ? null : Availability.Reason(Upscalers.FeatureOf(ask));
             UpscalerKind running = Upscalers.Running;   // the provider actually up, not Resolve's hardware guess: Off in post-only / after a failed init
             if (reason != null && want != UpscalerKind.Auto && running != want && running != UpscalerKind.Off)   // D3D11 FSR/XeSS pin: Auto's provider runs instead
-                reason += string.Format(DlssConfig.Loc(" ({0} runs instead)", " (вместо него работает {0})"), running);
+                reason += string.Format(DlssConfig.Loc(" ({0} runs instead)", " (вместо него работает {0})"), UpscalerNameOf(running));
             string label = UpscalerLabels[(int)want];
-            if (want == UpscalerKind.Auto && resolved != UpscalerKind.Off) label += " (" + resolved + ")";
+            if (want == UpscalerKind.Auto && resolved != UpscalerKind.Off) label += " (" + UpscalerNameOf(resolved) + ")";
             GraphicsPanel.SetRaw(upscaler.CurrentItem, upscaler.CurrentItemText, label);
             GraphicsPanel.Grey(upscaler.CurrentItem.gameObject, reason != null);
             GraphicsPanel.Tip(upscaler.CentralButton.gameObject, reason ?? DlssConfig.Loc(
@@ -192,8 +236,9 @@ namespace Renderforge
             UpscalerKind target = Upscalers.Resolve(Upscalers.Wanted);
             bool switching = target != UpscalerKind.Off && target != Upscalers.Running && Availability.Reason(Upscalers.FeatureOf(target)) == null;
             bool dlss = (switching ? target : Upscalers.Running) == UpscalerKind.DLSS;
-            int modelIdx = DlssConfig.ClampIndex(pendingModel, ModelLabels.Length, (int)DlssModel.Auto);
-            GraphicsPanel.SetRaw(model.CurrentItem, model.CurrentItemText, ModelLabels[modelIdx]);
+            var labels = ModelLabels;
+            int modelIdx = DlssConfig.ClampIndex(pendingModel, labels.Length, (int)DlssModel.Auto);
+            GraphicsPanel.SetRaw(model.CurrentItem, model.CurrentItemText, labels[modelIdx]);
             GraphicsPanel.Grey(model.CurrentItem.gameObject, !dlss);
             GraphicsPanel.Tip(model.CentralButton.gameObject, dlss
                 ? DlssConfig.Loc("Auto = K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance. K/J: transformer, best quality. M/L: newer transformer, sharper with less ghosting, L the most expensive. E/F: older CNN model, about half the GPU cost of K (deprecated by NVIDIA). Switches live.",
@@ -219,9 +264,10 @@ namespace Renderforge
 
         private static void ShowFrameGen()
         {
-            int fgIdx = DlssConfig.ClampIndex(pendingFrameGen, FrameGenLabels.Length, (int)FrameGenMode.Off);
+            var labels = FrameGenLabels;
+            int fgIdx = DlssConfig.ClampIndex(pendingFrameGen, labels.Length, (int)FrameGenMode.Off);
             string reason = FrameGenReason(fgIdx);
-            GraphicsPanel.SetRaw(frameGen.CurrentItem, frameGen.CurrentItemText, FrameGenLabels[fgIdx]);
+            GraphicsPanel.SetRaw(frameGen.CurrentItem, frameGen.CurrentItemText, labels[fgIdx]);
             GraphicsPanel.Grey(frameGen.CurrentItem.gameObject, reason != null);
             GraphicsPanel.Tip(frameGen.CentralButton.gameObject, reason ?? DlssConfig.Loc(
                 "DirectX 12 with an upscaler active; 3x and 4x need DLSS-G on an RTX 50 GPU.",
@@ -247,7 +293,7 @@ namespace Renderforge
                 UpscalerKind kind = UpscalerAt(index);
                 pendingUpscaler = (int)kind;
                 if (RenderforgeMod.Instance == null) return;
-                RenderforgeMod.SetUpscaler(kind.ToString());   // live switch (or refused with the row's reason) + save
+                RenderforgeMod.SetUpscaler(UpscalerNameOf(kind));   // live switch (or refused with the row's reason) + save
                 ShowUpscaler();
                 ShowModel();                   // greyed unless DLSS runs
                 GraphicsPanel.SyncQuality();   // the quality row's labels depend on the provider
@@ -260,7 +306,7 @@ namespace Renderforge
             try
             {
                 pendingModel = DlssConfig.ClampIndex(index, ModelLabels.Length, (int)DlssModel.Auto);
-                if (RenderforgeMod.Instance != null) RenderforgeMod.SetDlssModel(((DlssModel)pendingModel).ToString());   // saved; the driver re-creates DLSS on it
+                if (RenderforgeMod.Instance != null) RenderforgeMod.SetDlssModel(ModelNameOf((DlssModel)pendingModel));   // saved; the driver re-creates DLSS on it
                 ShowModel();
             }
             catch (Exception ex) { Log("DLSS model picker change failed", ex); }
@@ -273,7 +319,7 @@ namespace Renderforge
                 pendingFrameGen = DlssConfig.ClampIndex(index, FrameGenLabels.Length, (int)FrameGenMode.Off);
                 ShowFrameGen();
                 if (RenderforgeMod.Instance == null || FrameGenReason(pendingFrameGen) != null) return;   // unavailable: greyed + tooltip, write nothing
-                RenderforgeMod.SetFrameGen(((FrameGenMode)pendingFrameGen).ToString());
+                RenderforgeMod.SetFrameGen(FrameGenNameOf((FrameGenMode)pendingFrameGen));
             }
             catch (Exception ex) { Log("frame-generation picker change failed", ex); }
         }
@@ -303,7 +349,7 @@ namespace Renderforge
                 rendererTouched = false;
                 RenderforgeMod.SaveConfig();
                 ShowRenderer();
-                if (ask) RendererSwitch.Confirm(pendingRenderer == RendererMode.DirectX12, ShowRenderer);
+                if (ask) RendererSwitch.Confirm(pendingRenderer == RendererMode.DirectX12, ShowRendererAction);
             }
             catch (Exception ex) { Log("renderer apply failed", ex); }
         }

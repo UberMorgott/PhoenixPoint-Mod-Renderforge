@@ -23,6 +23,8 @@ namespace Renderforge
         /// <summary>Short name for the overlay: "D3D11" / "D3D12" / whatever Unity reports otherwise.</summary>
         internal static readonly string ApiName = IsD3D11 ? "D3D11" : IsD3D12 ? "D3D12" : Api.ToString();
 
+        private static string cachedExhaustedLang, cachedExhaustedReason, cachedExhaustedText;
+
         /// <summary>D3D12 but Unity never called UnityPluginLoad (bit0 of Dlss_UnityIface): the shim was loaded from the mod
         /// folder, not from Plugins\x86_64 — Native.EnsureStaged has copied it there and a restart picks it up.</summary>
         internal static bool NeedsRestart { get { return IsD3D12 && Native.Handle != System.IntPtr.Zero && Native.UnityIface() == 0; } }
@@ -86,7 +88,19 @@ namespace Renderforge
                                               "Нет файла: ни одного рантайма генерации кадров (пакет AMD / Intel / NVIDIA)");
                     // Every provider Auto could try failed this session: the shim's own reason (vendor DLLs, SDK init) is the tooltip.
                     if (FrameGen.Exhausted)
-                        return DlssConfig.Loc("Frame generation failed: ", "Генерация кадров не запустилась: ") + FrameGen.LastReason;
+                    {
+                        string lang = DlssConfig.Language;
+                        string last = FrameGen.LastReason;
+                        if (cachedExhaustedText == null
+                            || !string.Equals(cachedExhaustedLang, lang, System.StringComparison.Ordinal)
+                            || !string.Equals(cachedExhaustedReason, last, System.StringComparison.Ordinal))
+                        {
+                            cachedExhaustedLang = lang;
+                            cachedExhaustedReason = last;
+                            cachedExhaustedText = DlssConfig.Loc("Frame generation failed: ", "Генерация кадров не запустилась: ") + last;
+                        }
+                        return cachedExhaustedText;
+                    }
                     return null;
                 default:
                     return null;

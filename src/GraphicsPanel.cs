@@ -19,6 +19,8 @@ namespace Renderforge
         private const string SliderName = "DlssSharpness";
         // Provider-dependent: DLSS calls the 1.0x ratio "DLAA", FSR/XeSS call it "Native AA".
         private static string[] Labels { get { return Upscalers.QualityLabels; } }
+        private static readonly Action<int> OnQualityChanged = OnChanged;
+        private static readonly UnityEngine.Events.UnityAction<float> OnSharpAction = OnSharp;
         private static bool loggedError;
         private static ArrowPickerController picker;
         private static Slider sharp;
@@ -53,8 +55,9 @@ namespace Renderforge
                 SetRaw(picker.Title, null, DlssConfig.Loc("Quality", "Качество").ToUpperInvariant());
                 picker.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
                 picker.gameObject.SetActive(true);
-                int idx = LabelIndex(mod.Cfg.Mode);
-                picker.Init(Labels.Length, idx, i => OnChanged(picker, i));
+                var labels = Labels;
+                int idx = LabelIndex(mod.Cfg.Mode, labels.Length);
+                picker.Init(labels.Length, idx, OnQualityChanged);
                 BuildSlider(__instance, picker.transform, mod.Cfg);
                 after = LutPanel.Build(__instance, sharp != null ? sharp.transform.parent : picker.transform, mod.Cfg);
                 after = ColorVisionPanel.Build(__instance, after, mod.Cfg);
@@ -133,7 +136,7 @@ namespace Renderforge
             var labels = Labels;
             int idx = LabelIndex(mod.Cfg.Mode, labels.Length);
             string reason = QualityReason(mod.Cfg);
-            Pickers.ReInit(picker, labels.Length, idx, i => OnChanged(picker, i));
+            Pickers.ReInit(picker, labels.Length, idx, OnQualityChanged);
             SetRaw(picker.CurrentItem, picker.CurrentItemText, labels[idx]);
             Grey(picker.CurrentItem.gameObject, reason != null);
             Tip(picker.CentralButton.gameObject, reason);
@@ -142,23 +145,50 @@ namespace Renderforge
 
         /// <summary>Row index for a config mode. UltraQuality/UltraQualityPlus exist only in XeSS's label set; on
         /// DLSS/FSR the shim runs them as Quality (ToNgxQuality / ToFfxQuality `default`), so the label says so too.</summary>
-        private static int LabelIndex(RenderforgeMode mode) => LabelIndex(mode, Labels.Length);
-
         private static int LabelIndex(RenderforgeMode mode, int labelCount)
         {
             int idx = (int)mode;
             if (idx < 0) return 0;
             if (idx >= labelCount)
-                return Enum.IsDefined(typeof(RenderforgeMode), mode) ? (int)RenderforgeMode.Quality : 0;
+                return idx <= (int)RenderforgeMode.UltraQualityPlus ? (int)RenderforgeMode.Quality : 0;
             return idx;
         }
 
-        private static void OnChanged(ArrowPickerController target, int i)
+        private static string ModeName(RenderforgeMode mode)
+        {
+            switch (mode)
+            {
+                case RenderforgeMode.Off: return "Off";
+                case RenderforgeMode.Auto: return "Auto";
+                case RenderforgeMode.DLAA: return "DLAA";
+                case RenderforgeMode.Quality: return "Quality";
+                case RenderforgeMode.Balanced: return "Balanced";
+                case RenderforgeMode.Performance: return "Performance";
+                case RenderforgeMode.UltraPerformance: return "UltraPerformance";
+                case RenderforgeMode.UltraQuality: return "UltraQuality";
+                case RenderforgeMode.UltraQualityPlus: return "UltraQualityPlus";
+                default: return "Off";
+            }
+        }
+
+        private static string DebugViewName(DebugView view)
+        {
+            switch (view)
+            {
+                case DebugView.Passthrough: return "Passthrough";
+                case DebugView.Depth: return "Depth";
+                case DebugView.MotionVectors: return "MotionVectors";
+                default: return "None";
+            }
+        }
+
+        private static void OnChanged(int i)
         {
             try
             {
                 var mod = RenderforgeMod.Instance;
-                if (mod == null) return;
+                var target = picker;
+                if (mod == null || target == null) return;
                 var labels = Labels;
                 int safe = DlssConfig.ClampIndex(i, labels.Length, 0);
                 string reason = QualityReason(mod.Cfg);
@@ -170,7 +200,7 @@ namespace Renderforge
                     Tip(target.CentralButton.gameObject, reason);
                     return;
                 }
-                RenderforgeMod.SetMode(((RenderforgeMode)safe).ToString(), Diagnostics.View.ToString());
+                RenderforgeMod.SetMode(ModeName((RenderforgeMode)safe), DebugViewName(Diagnostics.View));
                 RenderforgeMod.SaveConfig();
                 SyncQuality();
             }
@@ -210,7 +240,7 @@ namespace Renderforge
             sharp.SetValueWithoutNotify(Mathf.Clamp(cfg.Sharpness, 0, 100));
             ShowSharp((int)sharp.value);
             sharp.onValueChanged.RemoveAllListeners();
-            sharp.onValueChanged.AddListener(OnSharp);
+            sharp.onValueChanged.AddListener(OnSharpAction);
             Tip(sharp.gameObject, DlssConfig.Loc("RCAS sharpening after reconstruction; 0 = off. Default: 40.",
                                                  "Резкость RCAS после реконструкции; 0 = выкл. По умолчанию: 40."));
             SetSliderEnabled(RenderforgeMod.Available);

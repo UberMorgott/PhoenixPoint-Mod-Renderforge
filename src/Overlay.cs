@@ -197,8 +197,11 @@ namespace Renderforge
                 sb.Append(EffectiveModeName(d.LiveMode, Upscalers.Running));
                 if (d.LiveMode == RenderforgeMode.Auto) sb.Append('/').Append(QualityName(d.Quality));
                 sb.Append(" (");
-                if (d.RenderW != d.OutW || d.RenderH != d.OutH) sb.Append(d.RenderW).Append('x').Append(d.RenderH).Append(" -> ");
-                sb.Append(d.OutW).Append('x').Append(d.OutH).Append(')');
+                if (d.RenderW != d.OutW || d.RenderH != d.OutH)
+                {
+                    AppendInt(sb, d.RenderW); sb.Append('x'); AppendInt(sb, d.RenderH); sb.Append(" -> ");
+                }
+                AppendInt(sb, d.OutW); sb.Append('x'); AppendInt(sb, d.OutH); sb.Append(')');
             }
             else sb.Append("Off");
             sb.Append("\nAA: ");
@@ -217,8 +220,8 @@ namespace Renderforge
                 sb.Append("off");
                 if (fgReason != null) sb.Append(" (").Append(fgReason).Append(')');
             }
-            sb.Append("\nFPS: ").Append(baseFps);
-            if (FgFps > 0) sb.Append(" / ").Append(FgFps);
+            sb.Append("\nFPS: "); AppendInt(sb, baseFps);
+            if (FgFps > 0) { sb.Append(" / "); AppendInt(sb, FgFps); }
             sb.Append(" (");
             AppendFixed(sb, avg * 1000f, 1);
             sb.Append(" ms)");

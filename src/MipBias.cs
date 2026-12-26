@@ -34,6 +34,10 @@ namespace Renderforge
         private static float writtenBias = float.NaN, writtenUiPin = float.NaN;
         private static bool writtenUiPinOn;
         private static int lastSpriteCount = -1;   // Sprite count at the last sweep (-1 = none yet)
+        private static readonly Stopwatch sweepSw = new Stopwatch();
+        private static readonly HashSet<Texture2D> uiTexScratch = new HashSet<Texture2D>();
+        private static readonly HashSet<int> liveIdsScratch = new HashSet<int>();
+        private static readonly List<int> deadIdsScratch = new List<int>();
 
         private static float Orig(int id)
         {
@@ -71,6 +75,7 @@ namespace Renderforge
             Kind k;
             if (!seen.TryGetValue(id, out k))
             {
+                if (Skip(t.name)) { seen[id] = Kind.Skip; return; }
                 float origBias = t.mipMapBias;
                 if (origBias != 0f) origNonZero[id] = origBias;
             }
@@ -86,7 +91,7 @@ namespace Renderforge
             var log = RenderforgeMod.Instance?.Logger;
             try
             {
-                var sw = Stopwatch.StartNew();
+                sweepSw.Restart();
                 var all = Resources.FindObjectsOfTypeAll<Texture2D>();
                 if (!sampled) { sampled = true; log?.LogInfo("MipBias: originals max|bias|=" + SampleMax(all).ToString("F3") + " over " + Math.Min(20, all.Length) + " sampled"); }
                 if (full) { writtenBias = writtenUiPin = float.NaN; lastSpriteCount = -1; }
@@ -165,28 +170,46 @@ namespace Renderforge
                 int pruned = 0;
                 if (seen.Count > all.Length)
                 {
-                    var live = new HashSet<int>();
-                    foreach (var t in all) if (!ReferenceEquals(t, null)) live.Add(t.GetInstanceID());
-                    var dead = new List<int>();
-                    foreach (var id in seen.Keys) if (!live.Contains(id)) dead.Add(id);
-                    foreach (var id in dead) { seen.Remove(id); origNonZero.Remove(id); }
-                    pruned = dead.Count;
+                    liveIdsScratch.Clear();
+                    deadIdsScratch.Clear();
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        var t = all[i];
+                        if (!ReferenceEquals(t, null)) liveIdsScratch.Add(t.GetInstanceID());
+                    }
+                    foreach (var id in seen.Keys) if (!liveIdsScratch.Contains(id)) deadIdsScratch.Add(id);
+                    for (int i = 0; i < deadIdsScratch.Count; i++)
+                    {
+                        int id = deadIdsScratch[i];
+                        seen.Remove(id);
+                        origNonZero.Remove(id);
+                    }
+                    pruned = deadIdsScratch.Count;
+                    liveIdsScratch.Clear();
+                    deadIdsScratch.Clear();
                 }
-                log?.LogInfo("MipBias: bias=" + bias.ToString("F3") + " applied to " + n + " textures (ui=" + CurrentUiBias.ToString("F3") + " on " + nUi + " sprite textures, new " + added + ", promoted " + promoted + ", unchanged " + kept + ", skipped " + skipped + ", pruned " + pruned + (full ? ", full" : "") + ") in " + sw.ElapsedMilliseconds + " ms");
+                log?.LogInfo("MipBias: bias=" + bias.ToString("F3") + " applied to " + n + " textures (ui=" + CurrentUiBias.ToString("F3") + " on " + nUi + " sprite textures, new " + added + ", promoted " + promoted + ", unchanged " + kept + ", skipped " + skipped + ", pruned " + pruned + (full ? ", full" : "") + ") in " + sweepSw.ElapsedMilliseconds + " ms");
             }
             catch (Exception ex) { log?.LogError("MipBias sweep threw: " + ex.Message); }
+            finally
+            {
+                uiTexScratch.Clear();
+                liveIdsScratch.Clear();
+                deadIdsScratch.Clear();
+            }
         }
 
         private static HashSet<Texture2D> UiTextures(Sprite[] sprites)
         {
-            var set = new HashSet<Texture2D>();
-            foreach (var s in sprites)
+            uiTexScratch.Clear();
+            for (int i = 0; i < sprites.Length; i++)
             {
+                var s = sprites[i];
                 if (s == null) continue;
                 var t = s.texture;
-                if (t != null) set.Add(t);
+                if (t != null) uiTexScratch.Add(t);
             }
-            return set;
+            return uiTexScratch;
         }
 
         /// <summary>Smallest scaleFactor over root ScreenSpaceOverlay canvases = the game's own 4K-reference UI
