@@ -19,6 +19,9 @@ namespace Renderforge
         internal const int BitGcEngine = 1 << 12;
         internal const int BitGcTactical = 1 << 13;
         internal const int BitGcGeoscape = 1 << 14;
+        internal const int BitGpuBoost = 1 << 15;
+        internal const int BitLoadBoost = 1 << 16;
+        internal const int BitAiBoost = 1 << 17;
 
         // #11 off by default until GPU mist convergence is verified (protects IsInMist, saves, MP2 MistSync).
         internal const int DefaultMask = ~BitMistPaused;
@@ -36,11 +39,14 @@ namespace Renderforge
             PerfGcEngine.Reset();
             PerfGcTactical.Reset();
             PerfGcGeoscape.Reset();
+            PerfGpuBoost.Reset();
+            PerfLoadBoost.Reset();
+            PerfAiBoost.Reset();
         }
 
         internal static string GetStats()
         {
-            var sb = new StringBuilder(256);
+            var sb = new StringBuilder(384);
             sb.Append("perf=").Append(Enabled ? "on" : "off")
               .Append(" mask=0x").Append(((uint)Mask).ToString("X"));
             PerfRender.AppendStats(sb);
@@ -49,6 +55,9 @@ namespace Renderforge
             PerfGcEngine.AppendStats(sb);
             PerfGcTactical.AppendStats(sb);
             PerfGcGeoscape.AppendStats(sb);
+            PerfGpuBoost.AppendStats(sb);
+            PerfLoadBoost.AppendStats(sb);
+            PerfAiBoost.AppendStats(sb);
             return sb.ToString();
         }
     }
