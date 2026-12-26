@@ -102,27 +102,62 @@ Then re-run this script.
 Write-Host "Packing Dist..." -ForegroundColor Cyan
 & $pack
 
-# --- 4. Stamp changenote into the vdf -------------------------------------
-# Escape backslashes and quotes for VDF, then replace the changenote value.
-$escaped = $ChangeNote -replace '\\', '\\\\' -replace '"', '\"'
-$vdfText = [regex]::Replace(
-    $vdfText,
-    '("changenote"\s*")[^"]*(")',
-    { param($m) $m.Groups[1].Value + $escaped + $m.Groups[2].Value }
-)
-Set-Content -Path $vdf -Value $vdfText -Encoding UTF8 -NoNewline
+# --- 4. Resolve paths & stamp changenote into a temp upload VDF -----------
+function Escape-VdfValue {
+    param([string] $Value)
+    return $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '').Replace("`n", '\n')
+}
+
+function Get-VdfField {
+    param([string] $Text, [string] $Key)
+    $m = [regex]::Match($Text, '"' + [regex]::Escape($Key) + '"\s*"((?:[^"\\]|\\.)*)"')
+    if (-not $m.Success) { return $null }
+    return [regex]::Replace($m.Groups[1].Value, '\\([\\"])', '$1')
+}
+
+function Set-VdfField {
+    param([string] $Text, [string] $Key, [string] $Value, [switch] $RawPath)
+    $escaped = if ($RawPath) { $Value.Replace('"', '\"') } else { Escape-VdfValue $Value }
+    return [regex]::Replace(
+        $Text,
+        '("' + [regex]::Escape($Key) + '"\s*")(?:[^"\\]|\\.)*(")',
+        { param($m) $m.Groups[1].Value + $escaped + $m.Groups[2].Value }
+    )
+}
+
+function Resolve-VdfPath {
+    param([string] $Raw, [string] $BaseDir, [string] $DefaultRel)
+    $p = if ([string]::IsNullOrWhiteSpace($Raw)) { $DefaultRel } else { $Raw }
+    if ([System.IO.Path]::IsPathRooted($p)) { return $p }
+    return [System.IO.Path]::GetFullPath((Join-Path $BaseDir $p))
+}
+
+$contentFolder = Resolve-VdfPath (Get-VdfField $vdfText 'contentfolder') $here 'Dist'
+$previewFile   = Resolve-VdfPath (Get-VdfField $vdfText 'previewfile')   $here 'image\steam_preview.jpg'
+
+$uploadText = Set-VdfField $vdfText 'contentfolder' $contentFolder -RawPath
+$uploadText = Set-VdfField $uploadText 'previewfile' $previewFile -RawPath
+$uploadText = Set-VdfField $uploadText 'changenote' $ChangeNote
+
+$uploadVdf = Join-Path ([System.IO.Path]::GetTempPath()) "renderforge-upload-$PID.vdf"
+Set-Content -Path $uploadVdf -Value $uploadText -Encoding UTF8 -NoNewline
 
 # --- 5. Upload via SteamCMD ----------------------------------------------
-if (-not $SteamUser) {
-    $SteamUser = Read-Host "Steam account name"
-}
-Write-Host "Uploading to Steam Workshop as '$SteamUser'..." -ForegroundColor Cyan
-Write-Host "(SteamCMD will prompt for password + Steam Guard/2FA in its console.)"
+try {
+    if (-not $SteamUser) {
+        $SteamUser = Read-Host "Steam account name"
+    }
+    Write-Host "Uploading to Steam Workshop as '$SteamUser'..." -ForegroundColor Cyan
+    Write-Host "(SteamCMD will prompt for password + Steam Guard/2FA in its console.)"
 
-& $steam +login $SteamUser +workshop_build_item $vdf +quit
-$code = $LASTEXITCODE
-if ($code -ne 0) {
-    Write-Error "SteamCMD exited with code $code. Check its output above."
-    exit $code
+    & $steam +login $SteamUser +workshop_build_item $uploadVdf +quit
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        Write-Error "SteamCMD exited with code $code. Check its output above."
+        exit $code
+    }
+    Write-Host "`nDone. Verify the item on the Workshop page." -ForegroundColor Green
 }
-Write-Host "`nDone. Verify the item on the Workshop page." -ForegroundColor Green
+finally {
+    if (Test-Path $uploadVdf) { Remove-Item -LiteralPath $uploadVdf -Force -ErrorAction SilentlyContinue }
+}

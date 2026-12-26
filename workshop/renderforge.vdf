@@ -10,19 +10,17 @@
 //       rides the logged-in Steam client). It stamps the real publishedfileid
 //       into this file after --create. SteamCMD + update.ps1 is the fallback.
 //
-//   contentfolder  = absolute path to the assembled /Dist (contents of the
-//                    Full release stage). Run workshop\pack-dist.ps1 first.
-//   previewfile    = absolute path to the preview image (<= 1 MB).
+//   contentfolder  = path to the assembled /Dist (relative to the workshop
+//                    folder; update.ps1 resolves it to an absolute path).
+//                    Run workshop\pack-dist.ps1 first.
+//   previewfile    = path to the preview image (<= 1 MB), relative to workshop\.
 //   changenote     = shown in the item's change history.
-//
-// Paths below assume the repo lives at E:\DEV\PhoenixPoint\Renderforge.
-// Adjust if your checkout is elsewhere.
 
 "workshopitem"
 {
 	"appid"           "839770"
 	"publishedfileid" "3796708495"
-	"contentfolder"   "E:\DEV\PhoenixPoint\Renderforge\workshop\Dist"
-	"previewfile"     "E:\DEV\PhoenixPoint\Renderforge\workshop\image\steam_preview.jpg"
+	"contentfolder"   "Dist"
+	"previewfile"     "image\steam_preview.jpg"
 	"changenote"      ""
 }
