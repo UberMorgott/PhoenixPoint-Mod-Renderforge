@@ -88,6 +88,21 @@ namespace Renderforge
         private static readonly List<Flip> flips = new List<Flip>();
         private static bool flipsHeld;                // the present camera is drawing the previous frame's split (BeginPresent .. EndPresent)
         private static int flipsDeferred;             // side changes the present camera drew one frame late, this activation (Status)
+        private static bool craftsShifted;            // true only when ShiftCrafts moved at least one aircraft this frame
+        private static int origLayersPruneAt = 2048;  // throttle 17k-entry origLayers dead-key sweeps
+        private static readonly List<GeoSiteVisualsController> deadNear = new List<GeoSiteVisualsController>();
+        private static readonly List<Transform> deadOrigLayers = new List<Transform>();
+        private static readonly List<Canvas> deadOrigWorldCam = new List<Canvas>();
+        private static readonly List<Camera> deadCamMasks = new List<Camera>();
+        private static readonly List<Light> deadLightMasks = new List<Light>();
+        private static readonly string NonD3dBlocker = "API " + Availability.ApiName + " (marker pass only verified on D3D11 and D3D12)";
+        private static readonly string[] ColorVisionBlockers =
+        {
+            null,
+            "colour vision Deuteranopia (markers would bypass the daltonisation pass)",
+            "colour vision Protanopia (markers would bypass the daltonisation pass)",
+            "colour vision Tritanopia (markers would bypass the daltonisation pass)",
+        };
         private static Transform hcRoot;              // the geoscape hierarchy the sites live in (hierarchyCount is per root)
         private static int walkedHc;
         private static float nextScan;
@@ -176,9 +191,13 @@ namespace Renderforge
             if (disabledByFailure) return "disabled after a failure (until the next level)";
             if (!IsGeoCam(sceneCam)) return "not the geoscape camera";
             if (passthrough) return "passthrough generation";
-            if (!Availability.IsD3D11 && !Availability.IsD3D12) return "API " + Availability.ApiName + " (marker pass only verified on D3D11 and D3D12)";
+            if (!Availability.IsD3D11 && !Availability.IsD3D12) return NonD3dBlocker;
             var cfg = RenderforgeMod.Instance?.Cfg;
-            if (cfg != null && cfg.ColorVision != ColorVisionMode.None) return "colour vision " + cfg.ColorVision + " (markers would bypass the daltonisation pass)";
+            if (cfg != null && cfg.ColorVision != ColorVisionMode.None)
+            {
+                int cv = (int)cfg.ColorVision;
+                return cv > 0 && cv < ColorVisionBlockers.Length ? ColorVisionBlockers[cv] : "colour vision active (markers would bypass the daltonisation pass)";
+            }
             if (camMgr == null) camMgr = GameUtl.GameComponent<CameraManager>();
             if (curtain == null) curtain = camMgr?.GetComponentInParent<LevelSwitchCurtainController>();
             if (curtain == null || !curtain.IsCurtainLifted) return "level curtain down";
@@ -225,6 +244,7 @@ namespace Renderforge
             int n = FullScan();
             ScanLoose();
             UpdateLoose();   // classified and layered before the first frame, like the sites
+            origLayersPruneAt = origLayers.Count + 2048;
             walkedHc = hcRoot ? hcRoot.hierarchyCount : -1;
             Log("drawn after reconstruction by the DlssPresent camera, layer " + layer + ", " + n + " sites / " + loose.Count + " aircraft + globe markers / " + origLayers.Count + " objects, " + camMasks.Count + " cameras lost the bit, GeoscapeCamera mask 0x" + origMask.ToString("X") + " -> 0x" + geo.cullingMask.ToString("X"));
         }
@@ -364,7 +384,7 @@ namespace Renderforge
             if (pendingFail != null) { Disable(pendingFail); pendingFail = null; }
             origLayers.Clear(); origWorldCam.Clear(); near.Clear(); camMasks.Clear(); lightMasks.Clear(); pixelLights.Clear(); heldShadows.Clear(); lightsForced = false;
             active.Clear(); cursor = 0; dirty.Clear(); rewalk.Clear(); sitesDied = false;
-            loose.Clear(); looseKnown.Clear(); looseSpawned.Clear(); flips.Clear(); flipsHeld = false;
+            loose.Clear(); looseKnown.Clear(); looseSpawned.Clear(); flips.Clear(); flipsHeld = false; craftsShifted = false; origLayersPruneAt = 2048;
             geo = null; M = null; curtain = null; camMgr = null; sync = null; cbPresent = null; hcRoot = null; layer = -1;
         }
 
@@ -390,11 +410,12 @@ namespace Renderforge
 
         private static void Log(string s) => RenderforgeMod.Instance?.Logger.LogInfo("Geoscape markers: " + s);
 
-        private static void PruneDead<K, V>(Dictionary<K, V> d) where K : Object
+        private static void PruneDead<K, V>(Dictionary<K, V> d, List<K> scratch) where K : Object
         {
-            List<K> dead = null;
-            foreach (var k in d.Keys) if (!k) { if (dead == null) dead = new List<K>(); dead.Add(k); }
-            if (dead != null) foreach (var k in dead) d.Remove(k);
+            scratch.Clear();
+            foreach (var k in d.Keys) if (!k) scratch.Add(k);
+            for (int i = 0; i < scratch.Count; i++) d.Remove(scratch[i]);
+            scratch.Clear();
         }
 
         /// <summary>Scene-wide search for GeoSiteVisualsControllers: activation, and the fallback when the OnEnable seam is
@@ -426,7 +447,7 @@ namespace Renderforge
         /// the new object on the marker layer.</summary>
         private static void DrainEvents()
         {
-            if (sitesDied) { sitesDied = false; active.RemoveAll(deadSite); PruneDead(near); cursor = 0; }
+            if (sitesDied) { sitesDied = false; active.RemoveAll(deadSite); PruneDead(near, deadNear); cursor = 0; }
             if (dirty.Count == 0) return;
             foreach (var v in dirty) Admit(v);
             dirty.Clear();
@@ -434,7 +455,7 @@ namespace Renderforge
 
         /// <summary>Safety net for spawners without a seam, every FallbackInterval: when the geoscape hierarchyCount moved,
         /// queue every near site for an amortised re-walk (RewalkPerFrame per frame); when it shrank, drop destroyed keys
-        /// from the maps (cheap managed liveness checks, but ~17k of them - not per frame). Without the OnEnable seam the
+        /// from the maps (cheap managed liveness checks, with origLayers throttled by growth). Without the OnEnable seam the
         /// scene-wide site search runs here too.</summary>
         private static void Fallback()
         {
@@ -447,13 +468,19 @@ namespace Renderforge
             double t0 = clock.Elapsed.TotalMilliseconds;
             if (hc < walkedHc)
             {
-                PruneDead(near); PruneDead(origLayers); PruneDead(origWorldCam); PruneDead(camMasks); PruneDead(lightMasks);
+                PruneDead(near, deadNear); PruneDead(origWorldCam, deadOrigWorldCam); PruneDead(camMasks, deadCamMasks); PruneDead(lightMasks, deadLightMasks);
+                if (origLayers.Count >= origLayersPruneAt)
+                {
+                    PruneDead(origLayers, deadOrigLayers);
+                    origLayersPruneAt = origLayers.Count + 2048;
+                }
                 active.RemoveAll(deadSite); cursor = 0;
             }
             if (!Hooked || hc < 0) { FullScan(); if (hc < 0 && hcRoot) hc = hcRoot.hierarchyCount; }
-            LightLayer();
             if (!CraftHooked || !GlobeMarkerHooked) ScanLoose();   // only without a seam: GeoVehicle.Initialize / GlobeMarker.Awake report every new one, an inactive instance on its activation
-            for (int i = 0; i < loose.Count; i++) loose[i].Kids = -1;   // something spawned somewhere: UpdateLoose re-walks the near ones this frame
+            LightLayer();
+            if (hc > walkedHc || hc < 0)
+                for (int i = 0; i < loose.Count; i++) loose[i].Kids = -1;   // something spawned: UpdateLoose re-walks the near ones this frame
             walkedHc = hc;
             rewalk.Clear();
             foreach (var kv in near) if (kv.Value && kv.Key) rewalk.Enqueue(kv.Key);
@@ -659,13 +686,15 @@ namespace Renderforge
             {
                 var k = loose[i];
                 if (k.Near == (k.FlipFrame == f) || k.Shifted || k.PoseFrame != f || !k.Root || (k.PrevPos == k.Pos && k.PrevRot == k.Rot)) continue;
-                k.HeldPos = k.Root.localPosition; k.HeldRot = k.Root.localRotation; k.Shifted = true;
+                k.HeldPos = k.Root.localPosition; k.HeldRot = k.Root.localRotation; k.Shifted = true; craftsShifted = true;
                 k.Root.SetPositionAndRotation(k.PrevPos, k.PrevRot);
             }
         }
 
         private static void UnshiftCrafts()
         {
+            if (!craftsShifted) return;
+            craftsShifted = false;
             for (int i = 0; i < loose.Count; i++)
             {
                 var k = loose[i];
@@ -913,15 +942,23 @@ namespace Renderforge
         private static System.Collections.IEnumerator Capture(string path)
         {
             yield return new WaitForEndOfFrame();
-            RenderTexture.active = null;   // the screen, whatever the last camera left bound
+            var prev = RenderTexture.active;
             int w = Screen.width, h = Screen.height;
             var tex = new Texture2D(w, h, TextureFormat.RGB24, false);
-            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
-            tex.Apply(false);
-            // ponytail: raw RGB24 bottom-up (~11 MB, ~10 ms) - EncodeToPNG would stall the frame ~150 ms mid-sweep; the
-            // reader converts. A background PNG encode if the dumps ever leave the test bench.
-            System.IO.File.WriteAllBytes(path, tex.GetRawTextureData());
-            Object.Destroy(tex);
+            try
+            {
+                RenderTexture.active = null;   // the screen, whatever the last camera left bound
+                tex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                tex.Apply(false);
+                // ponytail: raw RGB24 bottom-up (~11 MB, ~10 ms) - EncodeToPNG would stall the frame ~150 ms mid-sweep; the
+                // reader converts. A background PNG encode if the dumps ever leave the test bench.
+                System.IO.File.WriteAllBytes(path, tex.GetRawTextureData());
+            }
+            finally
+            {
+                RenderTexture.active = prev;
+                Object.Destroy(tex);
+            }
             // Crop anchor for the sweep metrics: the shown, camera-facing site marker nearest the screen centre (same
             // pick in every condition as long as the camera path is the same; the sidecar names it so that can be checked).
             var cam = DlssDriver.Instance ? DlssDriver.Instance.SceneCamera : null;

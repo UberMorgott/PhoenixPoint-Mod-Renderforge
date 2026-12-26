@@ -182,6 +182,9 @@ namespace Renderforge
         // string exactly as written at the call site; the other columns carry TFTV's language names. A missing file,
         // a bad header or an empty cell fall back to the inline EN/RU pair at the call site.
         private static StringTable table;
+        private static string loadedLang;
+        private static bool loadFailed;
+        private static Action<string> stringLog;
 
         /// <summary>I2 language code: "en", "ru", "zh-CN", … (LocalizationManager.cs:82, a field read after
         /// InitializeIfNeeded). "en" before I2 is up or on any failure.</summary>
@@ -190,35 +193,106 @@ namespace Renderforge
             get { try { return I2.Loc.LocalizationManager.CurrentLanguageCode ?? "en"; } catch { return "en"; } }
         }
 
+        private static bool IsEnglish(string lang)
+        {
+            return lang == null || lang == "en"
+                || (lang.Length > 2 && lang[0] == 'e' && lang[1] == 'n' && lang[2] == '-');
+        }
+
+        private static bool IsRussian(string lang)
+        {
+            return lang != null && (lang == "ru"
+                || (lang.Length > 2 && lang[0] == 'r' && lang[1] == 'u' && lang[2] == '-'));
+        }
+
         /// <summary>The table's cell for the current language when it has one; else the inline RU while the game
-        /// runs in Russian; else EN. One dictionary lookup per call - it runs from UI code.</summary>
+        /// runs in Russian; else EN. Lazy-loads only the active language on first non-EN call.</summary>
         internal static string Loc(string en, string ru)
         {
             string lang = Language;
+            if (IsEnglish(lang)) return en;
+            EnsureStringsLoaded(lang);
             string hit = table != null ? table.Lookup(en, lang) : null;
             if (hit != null) return hit;
-            return ru != null && (lang == "ru" || lang.StartsWith("ru-")) ? ru : en;
+            return ru != null && IsRussian(lang) ? ru : en;
         }
 
-        /// <summary>Parse the embedded CSV once (OnModEnabled). Any problem: report it, keep the inline fallback.</summary>
+        /// <summary>Record the logger and reset cached strings (OnModEnabled). Actual CSV parsing is deferred
+        /// until the first non-English Loc() call, loading only the active language column.</summary>
         internal static void LoadStrings(Action<string> log)
         {
             table = null;
+            loadedLang = null;
+            loadFailed = false;
+            stringLog = log;
+        }
+
+        private static void EnsureStringsLoaded(string lang)
+        {
+            if (loadFailed || string.Equals(loadedLang, lang, StringComparison.Ordinal)) return;
+            if (table != null && table.HasLanguage(lang)) { loadedLang = lang; return; }
+            loadedLang = lang;
+            table = null;
+            var log = stringLog;
             try
             {
                 using (var stream = typeof(DlssConfig).Assembly.GetManifestResourceStream("Renderforge.strings.csv"))
                 {
-                    if (stream == null) { log("strings.csv missing from the assembly - EN/RU fallback"); return; }
+                    if (stream == null) { loadFailed = true; log?.Invoke("strings.csv missing from the assembly - EN/RU fallback"); return; }
                     string text;
                     using (var reader = new StreamReader(stream, Encoding.UTF8, true)) text = reader.ReadToEnd();   // BOM dropped
                     string error;
-                    var parsed = StringTable.Parse(text, out error);
-                    if (parsed == null) { log("strings.csv " + error + " - EN/RU fallback"); return; }
+                    var parsed = StringTable.ParseLanguage(text, lang, out error);
+                    if (parsed == null) { loadFailed = true; log?.Invoke("strings.csv " + error + " - EN/RU fallback"); return; }
                     table = parsed;
-                    log("strings.csv: " + parsed.KeyCount + " keys, " + parsed.LanguageCount + " languages");
+                    log?.Invoke("strings.csv: " + parsed.KeyCount + " keys for '" + lang + "'");
                 }
             }
-            catch (Exception ex) { table = null; log("strings.csv parse failed - EN/RU fallback: " + ex.Message); }
+            catch (Exception ex) { loadFailed = true; table = null; log?.Invoke("strings.csv parse failed - EN/RU fallback: " + ex.Message); }
+        }
+
+        internal static T ValidEnum<T>(T value, T fallback) where T : struct
+        {
+            return Enum.IsDefined(typeof(T), value) ? value : fallback;
+        }
+
+        internal static int ClampIndex(int index, int length, int fallback = 0)
+        {
+            if (length <= 0) return 0;
+            return index >= 0 && index < length ? index : (fallback >= 0 && fallback < length ? fallback : 0);
+        }
+
+        /// <summary>Validate enums and clamp numeric ranges deserialized from ModConfig.json so out-of-range
+        /// values never throw IndexOutOfRangeException in UI pickers or sliders.</summary>
+        internal void Normalize()
+        {
+            Mode = ValidEnum(Mode, RenderforgeMode.Auto);
+            Sharpness = Mathf.Clamp(Sharpness, 0, 100);
+            Lut = ValidEnum(Lut, LutPreset.Off);
+            LutStrength = Mathf.Clamp(LutStrength, 0, 100);
+            SceneStyle = ValidEnum(SceneStyle, SceneStyle.Off);
+            SceneStyleStrength = Mathf.Clamp(SceneStyleStrength, 0, 100);
+            PixelSize = Mathf.Clamp(PixelSize, 2, 16);
+            ColorVision = ValidEnum(ColorVision, ColorVisionMode.None);
+            Exposure = Mathf.Clamp(Exposure, -40, 40);
+            LevelsBlack = Mathf.Clamp(LevelsBlack, 0, 40);
+            LevelsWhite = Mathf.Clamp(LevelsWhite, 215, 255);
+            Brightness = Mathf.Clamp(Brightness, -100, 100);
+            Contrast = Mathf.Clamp(Contrast, 50, 150);
+            Clarity = Mathf.Clamp(Clarity, 0, 100);
+            Vibrance = Mathf.Clamp(Vibrance, -100, 100);
+            Saturation = Mathf.Clamp(Saturation, 0, 200);
+            OverlayPosition = ValidEnum(OverlayPosition, OverlayCorner.TopCenter);
+            OverlayScale = float.IsNaN(OverlayScale) || float.IsInfinity(OverlayScale) ? 1.0f : Mathf.Clamp(OverlayScale, 0.5f, 3.0f);
+            FrameRateLimit = Mathf.Clamp(FrameRateLimit, 30, 300);
+            Renderer = ValidEnum(Renderer, RendererMode.Auto);
+            Upscaler = ValidEnum(Upscaler, UpscalerKind.Auto);
+            DlssModel = ValidEnum(DlssModel, DlssModel.Auto);
+            FrameGen = ValidEnum(FrameGen, FrameGenMode.Off);
+            Vignette = ValidEnum(Vignette, VignetteMode.Vanilla);
+            ShadowResolution = ValidEnum(ShadowResolution, ShadowResolutionMode.Vanilla);
+            Anisotropic = ValidEnum(Anisotropic, AnisotropicMode.Vanilla);
+            LodBias = !float.IsNaN(LodBias) && !float.IsInfinity(LodBias) && LodBias > 0f ? Mathf.Clamp(LodBias, 1f, 4f) : 0f;
         }
 
         /// <summary>NVSDK_NGX_DLSS_Hint_Render_Preset value for Dlss_SetDlssPreset; 0 = the shim's per-mode defaults.</summary>

@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using HarmonyLib;
 using PhoenixPoint.Common.View.ViewModules;
 using PhoenixPoint.Geoscape.View.ViewControllers;
@@ -20,6 +21,8 @@ namespace Renderforge
         internal const string FrameGenName = "RenderforgeFrameGen";
         internal const string ModelName = "RenderforgeDlssModel";
 
+        private static readonly FieldInfo OnChangedField = AccessTools.Field(typeof(UIModuleGraphicsOptionsPanel), "_onChanged");
+        private static readonly string[] RowNames = { RendererName, UpscalerName, ModelName, FrameGenName };
         private static bool loggedError;
         private static ArrowPickerController renderer, upscaler, model, frameGen;
         private static RendererMode pendingRenderer;
@@ -59,24 +62,24 @@ namespace Renderforge
         {
             var src = panel.TextureQualityPicker;
             var cfg = RenderforgeMod.Instance.Cfg;
-            onChanged = Traverse.Create(panel).Field("_onChanged").GetValue<Action>();
+            onChanged = OnChangedField != null ? (Action)OnChangedField.GetValue(panel) : null;
 
             Reset();
             renderer = Row(src, RendererName, DlssConfig.Loc("Renderer", "Рендерер"), src.transform.GetSiblingIndex() + 1);
             renderer.Init(RendererLabels.Length, pendingRenderer == RendererMode.DirectX12 ? 1 : 0, OnRenderer);
             ShowRenderer();
 
-            pendingUpscaler = (int)cfg.Upscaler;
+            pendingUpscaler = (int)UpscalerAt((int)cfg.Upscaler);
             upscaler = Row(src, UpscalerName, DlssConfig.Loc("Upscaler", "Апскейлер"), renderer.transform.GetSiblingIndex() + 1);
             upscaler.Init(UpscalerLabels.Length, pendingUpscaler, OnUpscaler);
             ShowUpscaler();
 
-            pendingModel = Mathf.Clamp((int)cfg.DlssModel, 0, ModelLabels.Length - 1);
+            pendingModel = DlssConfig.ClampIndex((int)cfg.DlssModel, ModelLabels.Length, (int)DlssModel.Auto);
             model = Row(src, ModelName, DlssConfig.Loc("DLSS model", "Модель DLSS"), upscaler.transform.GetSiblingIndex() + 1);
             model.Init(ModelLabels.Length, pendingModel, OnModel);
             ShowModel();
 
-            pendingFrameGen = (int)cfg.FrameGen;
+            pendingFrameGen = DlssConfig.ClampIndex((int)cfg.FrameGen, FrameGenLabels.Length, (int)FrameGenMode.Off);
             frameGen = Row(src, FrameGenName, DlssConfig.Loc("Frame generation", "Генерация кадров"), model.transform.GetSiblingIndex() + 1);
             frameGen.Init(FrameGenLabels.Length, pendingFrameGen, OnFrameGen);
             ShowFrameGen();
@@ -96,8 +99,14 @@ namespace Renderforge
         /// <summary>Drop the scene references on mod disable; the next panel Init rebuilds them.</summary>
         internal static void Clear()
         {
+            GraphicsPanel.Detach(renderer);
+            GraphicsPanel.Detach(upscaler);
+            GraphicsPanel.Detach(model);
+            GraphicsPanel.Detach(frameGen);
             renderer = upscaler = model = frameGen = null;
+            rendererTouched = false;
             onChanged = null;
+            loggedError = false;
             LutPanel.Clear();
             ColorVisionPanel.Clear();
             GradePanel.Clear();
@@ -107,7 +116,8 @@ namespace Renderforge
 
         internal static void Hide(Transform content)
         {
-            foreach (string n in new[] { RendererName, UpscalerName, ModelName, FrameGenName })
+            if (content == null) return;
+            foreach (string n in RowNames)
             {
                 var t = content.Find(n);
                 if (t != null) t.gameObject.SetActive(false);
@@ -135,8 +145,8 @@ namespace Renderforge
                 var go = UnityEngine.Object.Instantiate(src.gameObject, src.transform.parent);
                 go.name = name;
                 p = go.GetComponent<ArrowPickerController>();
-                GraphicsPanel.SetRaw(p.Title, null, title.ToUpperInvariant());
             }
+            GraphicsPanel.SetRaw(p.Title, null, title.ToUpperInvariant());
             p.transform.SetSiblingIndex(siblingIndex);
             p.gameObject.SetActive(true);
             return p;
@@ -162,8 +172,8 @@ namespace Renderforge
             string reason = ask == UpscalerKind.Off ? null : Availability.Reason(Upscalers.FeatureOf(ask));
             UpscalerKind running = Upscalers.Running;   // the provider actually up, not Resolve's hardware guess: Off in post-only / after a failed init
             if (reason != null && want != UpscalerKind.Auto && running != want && running != UpscalerKind.Off)   // D3D11 FSR/XeSS pin: Auto's provider runs instead
-                reason += DlssConfig.Loc(" (" + running + " runs instead)", " (вместо него работает " + running + ")");
-            string label = UpscalerLabels[pendingUpscaler];
+                reason += string.Format(DlssConfig.Loc(" ({0} runs instead)", " (вместо него работает {0})"), running);
+            string label = UpscalerLabels[(int)want];
             if (want == UpscalerKind.Auto && resolved != UpscalerKind.Off) label += " (" + resolved + ")";
             GraphicsPanel.SetRaw(upscaler.CurrentItem, upscaler.CurrentItemText, label);
             GraphicsPanel.Grey(upscaler.CurrentItem.gameObject, reason != null);
@@ -182,7 +192,8 @@ namespace Renderforge
             UpscalerKind target = Upscalers.Resolve(Upscalers.Wanted);
             bool switching = target != UpscalerKind.Off && target != Upscalers.Running && Availability.Reason(Upscalers.FeatureOf(target)) == null;
             bool dlss = (switching ? target : Upscalers.Running) == UpscalerKind.DLSS;
-            GraphicsPanel.SetRaw(model.CurrentItem, model.CurrentItemText, ModelLabels[pendingModel]);
+            int modelIdx = DlssConfig.ClampIndex(pendingModel, ModelLabels.Length, (int)DlssModel.Auto);
+            GraphicsPanel.SetRaw(model.CurrentItem, model.CurrentItemText, ModelLabels[modelIdx]);
             GraphicsPanel.Grey(model.CurrentItem.gameObject, !dlss);
             GraphicsPanel.Tip(model.CentralButton.gameObject, dlss
                 ? DlssConfig.Loc("Auto = K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance. K/J: transformer, best quality. M/L: newer transformer, sharper with less ghosting, L the most expensive. E/F: older CNN model, about half the GPU cost of K (deprecated by NVIDIA). Switches live.",
@@ -196,7 +207,7 @@ namespace Renderforge
         /// never snapped back.</summary>
         private static string FrameGenReason(int index)
         {
-            if (index == 0) return null;
+            if (index <= 0 || index >= FrameGenCaps.Length) return null;
             string r = Availability.Reason(Feature.FrameGen);
             if (r != null) return r;
             uint caps = FrameGen.Caps;
@@ -208,8 +219,9 @@ namespace Renderforge
 
         private static void ShowFrameGen()
         {
-            string reason = FrameGenReason(pendingFrameGen);
-            GraphicsPanel.SetRaw(frameGen.CurrentItem, frameGen.CurrentItemText, FrameGenLabels[pendingFrameGen]);
+            int fgIdx = DlssConfig.ClampIndex(pendingFrameGen, FrameGenLabels.Length, (int)FrameGenMode.Off);
+            string reason = FrameGenReason(fgIdx);
+            GraphicsPanel.SetRaw(frameGen.CurrentItem, frameGen.CurrentItemText, FrameGenLabels[fgIdx]);
             GraphicsPanel.Grey(frameGen.CurrentItem.gameObject, reason != null);
             GraphicsPanel.Tip(frameGen.CentralButton.gameObject, reason ?? DlssConfig.Loc(
                 "DirectX 12 with an upscaler active; 3x and 4x need DLSS-G on an RTX 50 GPU.",
@@ -232,9 +244,10 @@ namespace Renderforge
         {
             try
             {
-                pendingUpscaler = index;
+                UpscalerKind kind = UpscalerAt(index);
+                pendingUpscaler = (int)kind;
                 if (RenderforgeMod.Instance == null) return;
-                RenderforgeMod.SetUpscaler(UpscalerAt(index).ToString());   // live switch (or refused with the row's reason) + save
+                RenderforgeMod.SetUpscaler(kind.ToString());   // live switch (or refused with the row's reason) + save
                 ShowUpscaler();
                 ShowModel();                   // greyed unless DLSS runs
                 GraphicsPanel.SyncQuality();   // the quality row's labels depend on the provider
@@ -246,8 +259,8 @@ namespace Renderforge
         {
             try
             {
-                pendingModel = index;
-                if (RenderforgeMod.Instance != null) RenderforgeMod.SetDlssModel(((DlssModel)index).ToString());   // saved; the driver re-creates DLSS on it
+                pendingModel = DlssConfig.ClampIndex(index, ModelLabels.Length, (int)DlssModel.Auto);
+                if (RenderforgeMod.Instance != null) RenderforgeMod.SetDlssModel(((DlssModel)pendingModel).ToString());   // saved; the driver re-creates DLSS on it
                 ShowModel();
             }
             catch (Exception ex) { Log("DLSS model picker change failed", ex); }
@@ -257,10 +270,10 @@ namespace Renderforge
         {
             try
             {
-                pendingFrameGen = index;
+                pendingFrameGen = DlssConfig.ClampIndex(index, FrameGenLabels.Length, (int)FrameGenMode.Off);
                 ShowFrameGen();
-                if (RenderforgeMod.Instance == null || FrameGenReason(index) != null) return;   // unavailable: greyed + tooltip, write nothing
-                RenderforgeMod.SetFrameGen(((FrameGenMode)index).ToString());
+                if (RenderforgeMod.Instance == null || FrameGenReason(pendingFrameGen) != null) return;   // unavailable: greyed + tooltip, write nothing
+                RenderforgeMod.SetFrameGen(((FrameGenMode)pendingFrameGen).ToString());
             }
             catch (Exception ex) { Log("frame-generation picker change failed", ex); }
         }

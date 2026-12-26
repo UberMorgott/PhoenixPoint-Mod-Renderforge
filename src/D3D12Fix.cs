@@ -34,6 +34,9 @@ namespace Renderforge
         private const string ExposureBundle = "rf-exposure-d3d12.bundle";
         private static AssetBundle exposureBundle;
         private static bool exposureBundleTried;
+        private static ComputeShader cachedHistogram, cachedExposure;
+        private static readonly System.Reflection.FieldInfo layerResourcesField = AccessTools.Field(typeof(PostProcessLayer), "m_Resources");
+        private static ConditionalWeakTable<PostProcessProfile, object> disabledAoProfiles = new ConditionalWeakTable<PostProcessProfile, object>();
 
         // Unity's supportsComputeShaders and a non-null shader do not prove that its D3D12 kernels shipped.
         // Cache by managed shader identity without retaining unloaded Unity assets. HasKernel is the installed
@@ -61,6 +64,16 @@ namespace Renderforge
 
         private static readonly ConditionalWeakTable<ComputeShader, HistogramKernels> histogramKernels = new ConditionalWeakTable<ComputeShader, HistogramKernels>();
         private static readonly ConditionalWeakTable<ComputeShader, ExposureKernels> exposureKernels = new ConditionalWeakTable<ComputeShader, ExposureKernels>();
+        private static ComputeShader lastHistShader, lastExpShader;
+        private static bool lastHistOk;
+        private static ExposureKernels lastExpKernels;
+
+        internal static void ClearCache()
+        {
+            lastHistShader = null; lastExpShader = null; lastExpKernels = null;
+            DisableAo = false;
+            disabledAoProfiles = new ConditionalWeakTable<PostProcessProfile, object>();
+        }
 
         private static bool HasKernel(ComputeShader shader, string name)
         {
@@ -71,7 +84,12 @@ namespace Renderforge
         internal static bool HistogramSupported(PostProcessRenderContext context)
         {
             var shader = context?.resources?.computeShaders?.exposureHistogram;
-            return shader && histogramKernels.GetValue(shader, s => new HistogramKernels(s)).Supported;
+            if (!shader) return false;
+            if (ReferenceEquals(shader, lastHistShader)) return lastHistOk;
+            bool ok = histogramKernels.GetValue(shader, s => new HistogramKernels(s)).Supported;
+            lastHistShader = shader;
+            lastHistOk = ok;
+            return ok;
         }
 
         internal static bool ExposureSupported(PostProcessRenderContext context, EyeAdaptation adaptation)
@@ -79,24 +97,29 @@ namespace Renderforge
             if (!HistogramSupported(context)) return false;
             var shader = context?.resources?.computeShaders?.autoExposure;
             if (!shader) return false;
-            var kernels = exposureKernels.GetValue(shader, s => new ExposureKernels(s));
+            ExposureKernels kernels;
+            if (ReferenceEquals(shader, lastExpShader)) kernels = lastExpKernels;
+            else
+            {
+                kernels = exposureKernels.GetValue(shader, s => new ExposureKernels(s));
+                lastExpShader = shader;
+                lastExpKernels = kernels;
+            }
             // AutoExposureRenderer always uses fixed on history reset; progressive is only needed by that mode.
             return kernels.Fixed && (adaptation == EyeAdaptation.Fixed || kernels.Progressive);
         }
 
-        internal static bool Active
-        {
-            get { return SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12; }
-        }
+        internal static bool Active => Availability.IsD3D12;
 
-        internal static void Apply()
+        internal static void Apply(bool vanillaAoOff = false)
         {
+            if (vanillaAoOff) disabledAoProfiles = new ConditionalWeakTable<PostProcessProfile, object>();
             if (!Active) return;
             try
             {
                 foreach (var layer in UnityEngine.Object.FindObjectsOfType<PostProcessLayer>())
                 {
-                    var res = Traverse.Create(layer).Field("m_Resources").GetValue<PostProcessResources>();
+                    var res = layerResourcesField != null ? layerResourcesField.GetValue(layer) as PostProcessResources : null;
                     if (res != null && res.computeShaders != null)
                     {
                         res.computeShaders.lut3DBaker = null;
@@ -125,6 +148,12 @@ namespace Renderforge
             bool needHistogram = !(HasKernel(cs.exposureHistogram, "KEyeHistogramClear") && HasKernel(cs.exposureHistogram, "KEyeHistogram"));
             bool needExposure = !HasKernel(cs.autoExposure, "KAutoExposureAvgLuminance_fixed");
             if (!needHistogram && !needExposure) return;
+            if (cachedHistogram && cachedExposure)
+            {
+                if (needHistogram) cs.exposureHistogram = cachedHistogram;
+                if (needExposure) cs.autoExposure = cachedExposure;
+                return;
+            }
             if (exposureBundleTried && !exposureBundle) return; // Missing/unsupported bundle: keep the guarded dark path, warned once.
             try
             {
@@ -140,6 +169,8 @@ namespace Renderforge
                 bool histogramOk = HasKernel(histogram, "KEyeHistogramClear") && HasKernel(histogram, "KEyeHistogram");
                 bool exposureOk = HasKernel(exposure, "KAutoExposureAvgLuminance_fixed") && HasKernel(exposure, "KAutoExposureAvgLuminance_progressive");
                 if (!histogramOk || !exposureOk) throw new InvalidOperationException("bundle kernels histogram=" + histogramOk + " exposure=" + exposureOk);
+                cachedHistogram = histogram;
+                cachedExposure = exposure;
                 if (needHistogram) cs.exposureHistogram = histogram;
                 if (needExposure) cs.autoExposure = exposure;
                 RenderforgeMod.Instance?.Logger.LogInfo("Renderforge D3D12: exposure histogram + auto-exposure kernels supported via " + ExposureBundle);
@@ -155,8 +186,16 @@ namespace Renderforge
         {
             AmbientOcclusion ao;
             if (profile == null || !profile.TryGetSettings(out ao) || ao == null) return;
-            if (DisableAo) ao.enabled.value = false;
-            else ao.mode.Override(AmbientOcclusionMode.ScalableAmbientObscurance);
+            if (DisableAo)
+            {
+                if (ao.enabled.value) disabledAoProfiles.GetOrCreateValue(profile);
+                ao.enabled.value = false;
+            }
+            else
+            {
+                if (disabledAoProfiles.Remove(profile)) ao.enabled.value = true;
+                ao.mode.Override(AmbientOcclusionMode.ScalableAmbientObscurance);
+            }
         }
 
         /// <summary>PPCLI switch for the SAO-vs-off test:
@@ -172,6 +211,7 @@ namespace Renderforge
     [HarmonyPatch(typeof(AutoExposure), nameof(AutoExposure.IsEnabledAndSupported))]
     internal static class AutoExposure_D3D12Support_Patch
     {
+        static bool Prepare() => D3D12Fix.Active;
         static void Postfix(AutoExposure __instance, PostProcessRenderContext context, ref bool __result)
         {
             if (__result && D3D12Fix.Active)
@@ -184,6 +224,7 @@ namespace Renderforge
     [HarmonyPatch(typeof(Monitor), nameof(Monitor.IsRequestedAndSupported))]
     internal static class LightMeter_D3D12Support_Patch
     {
+        static bool Prepare() => D3D12Fix.Active;
         static void Postfix(Monitor __instance, PostProcessRenderContext context, ref bool __result)
         {
             // Block the histogram request and the debug layer's aggregate support test.
@@ -195,6 +236,7 @@ namespace Renderforge
     [HarmonyPatch(typeof(LightMeterMonitor), "Render")]
     internal static class LightMeter_D3D12Render_Patch
     {
+        static bool Prepare() => D3D12Fix.Active;
         static bool Prefix(PostProcessRenderContext context)
         {
             // RenderMonitors checks support only when deciding whether ANY monitor can run, then renders

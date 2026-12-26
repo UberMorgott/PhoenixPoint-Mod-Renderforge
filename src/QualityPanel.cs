@@ -100,8 +100,8 @@ namespace Renderforge
                 var go = UnityEngine.Object.Instantiate(panel.TextureQualityPicker.gameObject, content);
                 go.name = name;
                 row = go.GetComponent<ArrowPickerController>();
-                GraphicsPanel.SetRaw(row.Title, null, title.ToUpperInvariant());
             }
+            GraphicsPanel.SetRaw(row.Title, null, title.ToUpperInvariant());
             row.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
             row.gameObject.SetActive(true);
             row.Init(labels.Length, Mathf.Clamp(index, 0, labels.Length - 1), onChanged);
@@ -207,7 +207,14 @@ namespace Renderforge
             }
         }
 
-        internal static void Clear() { vignette = shadow = aniso = null; lod = null; lodValue = null; }
+        internal static void Clear()
+        {
+            GraphicsPanel.Detach(vignette);
+            GraphicsPanel.Detach(shadow);
+            GraphicsPanel.Detach(aniso);
+            GraphicsPanel.Detach(lod);
+            vignette = shadow = aniso = null; lod = null; lodValue = null; loggedError = false;
+        }
 
         private static void OnVignette(int index) => Change(cfg => cfg.Vignette = (VignetteMode)Mathf.Clamp(index, 0, 1));
         private static void OnShadow(int index) => Change(cfg => cfg.ShadowResolution = (ShadowResolutionMode)Mathf.Clamp(index, 0, 1));

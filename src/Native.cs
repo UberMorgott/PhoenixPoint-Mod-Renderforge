@@ -40,6 +40,9 @@ namespace Renderforge
             return fa.Exists && fb.Exists && fa.Length == fb.Length && fa.LastWriteTimeUtc == fb.LastWriteTimeUtc;
         }
 
+        private static string stagedModDir;
+        private static bool stagedMatches;
+
         /// <summary>Copies the mod's shim into Plugins\x86_64 (Unity calls UnityPluginLoad only for modules it resolves
         /// from there; the D3D12 backend needs the IUnityInterfaces that call delivers). Nobody runs deploy.ps1 on a
         /// Workshop install, so the mod stages the file itself. Unity loads the Plugins copy at startup, so it is locked in
@@ -47,6 +50,8 @@ namespace Renderforge
         /// one in, sweep the `.old*` leftovers on the next run. Never throws.</summary>
         public static void EnsureStaged(string modDir, Action<string> log)
         {
+            stagedModDir = modDir;
+            stagedMatches = false;
             try
             {
                 string src = Path.Combine(modDir, DllName), dst = StagedPath;
@@ -54,11 +59,12 @@ namespace Renderforge
                 if (Directory.Exists(PluginsDir))
                     foreach (string old in Directory.GetFiles(PluginsDir, DllName + ".old*"))
                         try { File.Delete(old); } catch (Exception) { }   // still mapped by this process: next run
-                if (SameFile(src, dst)) return;
+                if (SameFile(src, dst)) { stagedMatches = true; return; }
                 Directory.CreateDirectory(PluginsDir);
                 try
                 {
                     File.Copy(src, dst, true);
+                    stagedMatches = true;
                     log("[Renderforge] staged native shim into Plugins\\x86_64 (takes effect after restart)");
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -68,6 +74,7 @@ namespace Renderforge
                     if (File.Exists(aside)) aside = dst + ".old" + DateTime.UtcNow.Ticks;
                     File.Move(dst, aside);
                     File.Copy(src, dst);
+                    stagedMatches = true;
                     log("[Renderforge] updated staged native shim (takes effect after restart)");
                 }
             }
@@ -79,7 +86,9 @@ namespace Renderforge
             if (Handle != IntPtr.Zero) return true;
             string mine = Path.Combine(modDir, DllName), staged = StagedPath;
             // Prefer the Plugins copy (UnityPluginLoad) — but only when it is this build; a stale one would mismatch the ABI.
-            if (File.Exists(staged))
+            if (stagedModDir == modDir && stagedMatches)
+                Handle = LoadLibraryW(staged);
+            else if (File.Exists(staged))
             {
                 if (SameFile(mine, staged)) Handle = LoadLibraryW(staged);
                 else log("[Renderforge] Plugins\\x86_64\\" + DllName + " is stale — loading the mod copy; restart to pick up the staged one");
@@ -344,13 +353,15 @@ namespace Renderforge
             catch (Exception) { return -1; }
         }
 
+        private static readonly System.Text.StringBuilder versionBuf = new System.Text.StringBuilder(64);
+
         /// <summary>Version string of the live provider ("4.1.1", "3.1.5"; XeSS "2.0.2 DP4a" / "2.0.2 XMX"), "" when unknown.</summary>
         public static string ProviderVersion()
         {
             try
             {
-                var sb = new System.Text.StringBuilder(64);
-                return Dlss_ProviderVersion(sb, sb.Capacity) > 0 ? sb.ToString() : "";
+                versionBuf.Length = 0;
+                return Dlss_ProviderVersion(versionBuf, versionBuf.Capacity) > 0 ? versionBuf.ToString() : "";
             }
             catch (Exception) { return ""; }
         }

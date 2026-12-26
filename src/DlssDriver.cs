@@ -28,7 +28,7 @@ namespace Renderforge
         private DebugView wantView = DebugView.None;
         private Gen gen = Gen.Idle;
         private int genFrames;
-        private bool releaseQueued, shutdownRequested;
+        private bool releaseQueued, shutdownRequested, destroyed;
         private static bool quitting;
         // Only needed if another component destroys our persistent owner unexpectedly. One successor drains it.
         private static DlssDriver orphan;
@@ -59,7 +59,8 @@ namespace Renderforge
         private bool aaSaved;
         private PostProcessLayer.Antialiasing savedAA;
 
-        private float mipReapplyAt;         // second MipBias sweep 2 s after Live: level content still streaming in; also 0.5 s after a resolution change
+        private float mipReapplyAt;         // MipBias sweep 0.5 s after a resolution change
+        private bool levelSweepPending;     // OnLevelStart deferred MipBias sweep into the Creating -> Live sweep
         private int lastScreenW = Screen.width, lastScreenH = Screen.height;
         private long frames, resets;
         private string lastFail = "";
@@ -67,6 +68,10 @@ namespace Renderforge
 
         public bool IsLive => gen == Gen.Live;
         internal bool Retiring => gen == Gen.Releasing;
+        internal bool HasPendingShutdown => shutdownRequested && !destroyed;
+        internal bool WillRun => !broken && !suspended && RenderforgeMod.Available && NeedsPipeline(RenderforgeMod.Instance?.Cfg);
+        internal void MarkLevelSweep() { levelSweepPending = true; }
+        private void FlushLevelSweep() { if (!levelSweepPending) return; levelSweepPending = false; MipBias.Reapply(); }
         public bool Passthrough => passthrough;
         public Camera SceneCamera => cam;
         public PostProcessLayer Layer => layer;
@@ -83,7 +88,7 @@ namespace Renderforge
 
         public static DlssDriver Create()
         {
-            if (Instance != null)
+            if (Instance != null && !Instance.destroyed)
             {
                 if (Instance.shutdownRequested) Instance.broken = false;
                 Instance.shutdownRequested = false;
@@ -108,7 +113,9 @@ namespace Renderforge
         {
             shutdownRequested = true;
             wantMode = RenderforgeMode.Off;
+            switchPending = false;
             switchTo = UpscalerKind.Off;
+            levelSweepPending = false;
             if (gen != Gen.Releasing) BeginRelease();
         }
 
@@ -137,11 +144,20 @@ namespace Renderforge
         public void SwitchProvider(UpscalerKind kind)
         {
             switchTo = kind;
+            switchPending = true;
             if (gen == Gen.Live || gen == Gen.Creating) BeginRelease();
             else if (gen == Gen.Idle) genFrames = 0;
         }
 
-        private UpscalerKind switchTo = UpscalerKind.Off;   // Off = no switch pending
+        /// <summary>Cancel an in-flight provider switch (e.g. user switched back to the running provider or Off while Releasing).</summary>
+        public void CancelSwitch()
+        {
+            switchPending = false;
+            switchTo = UpscalerKind.Off;
+        }
+
+        private bool switchPending;
+        private UpscalerKind switchTo = UpscalerKind.Off;
 
         /// <summary>Level end: the level's camera is about to die. Release now even when a passthrough generation (upscaler
         /// Off, sharpen/LUT/grade on) would otherwise stay wanted - with wantMode == liveMode == Off, Apply(Off) alone kept
@@ -151,6 +167,7 @@ namespace Renderforge
         {
             suspended = true;
             wantMode = RenderforgeMode.Off;
+            levelSweepPending = false;
             if (gen == Gen.Live || gen == Gen.Creating) BeginRelease();
         }
 
@@ -158,8 +175,9 @@ namespace Renderforge
 
         public void Apply(RenderforgeMode mode, DebugView view)
         {
-            // Post-only: there is no upscaler to ask for a mode. Every generation is a passthrough one.
-            wantMode = RenderforgeMod.PostOnly ? RenderforgeMode.Off : mode;
+            // Post-only or Upscaler Off: there is no upscaler to ask for a mode. Every generation is a passthrough one.
+            wantMode = RenderforgeMod.PostOnly || Upscalers.Wanted == UpscalerKind.Off || Upscalers.Running == UpscalerKind.Off
+                ? RenderforgeMode.Off : mode;
             wantView = view;
             if (gen == Gen.Live && liveMode == wantMode && liveView != wantView && SameSizeClass(liveView, wantView))
             {
@@ -221,34 +239,41 @@ namespace Renderforge
             catch (Exception ex) { Fail("Update threw: " + ex); }
         }
 
+        private bool NeedsPipeline(DlssConfig cfg)
+        {
+            bool lutActive = cfg != null && cfg.Lut != LutPreset.Off && cfg.LutStrength > 0;
+            return wantMode != RenderforgeMode.Off || lutActive || SceneStylePanel.Active(cfg)
+                || ColorVisionPanel.Active(cfg) || GradePanel.Active(cfg) || (cfg != null && cfg.Sharpness > 0);
+        }
+
         private void Step()
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
-            bool lutActive = cfg != null && cfg.Lut != LutPreset.Off && cfg.LutStrength > 0;
             // Sharpness is its own reason to run: with the upscaler Off the NIS pass is the only thing on the frame.
-            bool needsPipeline = !suspended && (wantMode != RenderforgeMode.Off || lutActive || SceneStylePanel.Active(cfg)
-                || ColorVisionPanel.Active(cfg) || GradePanel.Active(cfg) || (cfg != null && cfg.Sharpness > 0));
+            bool needsPipeline = !suspended && NeedsPipeline(cfg);
             switch (gen)
             {
                 case Gen.Idle:
                     if (shutdownRequested)
                     {
-                        if (Native.Dlss_Shutdown() != 0) Destroy(gameObject);
+                        if (Native.Dlss_Shutdown() != 0) { destroyed = true; Destroy(gameObject); }
                         break;
                     }
-                    if (switchTo != UpscalerKind.Off)
+                    if (switchPending)
                     {
                         // Retirement was acknowledged by the render thread. A refused vendor shutdown still
                         // keeps this provider selected; a frame count cannot authorize freeing its resources.
                         if (!FrameGen.Release() || Native.Dlss_Shutdown() == 0) break;
-                        UpscalerKind k = switchTo; switchTo = UpscalerKind.Off;
+                        UpscalerKind k = switchTo; switchPending = false; switchTo = UpscalerKind.Off;
                         RenderforgeMod.ReinitNative(k);
-                        // ReinitNative may have just left post-only (or entered it): Apply is the single funnel that
-                        // maps Cfg.Mode through RenderforgeMod.PostOnly, so re-run it before StartGeneration.
-                        Apply(RenderforgeMod.Instance?.Cfg?.Mode ?? RenderforgeMode.Off, wantView);
+                        // ReinitNative may have just left post-only (or entered it): re-apply mode and FG before StartGeneration.
+                        var c = RenderforgeMod.Instance?.Cfg;
+                        Apply(c?.Mode ?? RenderforgeMode.Off, wantView);
+                        if (c != null) FrameGen.Apply(c);
                         break;   // needsPipeline was computed above with the stale mode; re-enter Idle next frame
                     }
                     if (needsPipeline && cam != null && cam.isActiveAndEnabled && RenderforgeMod.Available) StartGeneration();
+                    else if (!needsPipeline) FlushLevelSweep();
                     break;
                 case Gen.Creating:
                     if (++genFrames < 2) break;
@@ -268,8 +293,8 @@ namespace Renderforge
                     gen = Gen.Live;
                     resetNext = true;
                     AttachCamera();
-                    MipBias.Apply(passthrough ? 0f : Mathf.Log((float)renderW / outW, 2f));
-                    mipReapplyAt = Time.unscaledTime + 2f;
+                    bool swept = MipBias.ApplyAndCheck(passthrough ? 0f : Mathf.Log((float)renderW / outW, 2f));
+                    if (levelSweepPending) { levelSweepPending = false; if (!swept) MipBias.Reapply(); }
                     break;
                 case Gen.Live:
                     if (cam == null) { Fail("scene camera destroyed while live"); break; }
@@ -282,10 +307,15 @@ namespace Renderforge
                         BeginRelease();
                         break;
                     }
-                    if (wantsFeature && frames > 2)
+                    if (frames > 2)
                     {
                         int c, e, alive; _ = Native.Dlss_Status(out c, out e, out alive);   // returns the init code; only the out values matter here
-                        if ((e & 0xFFF00000) == 0xBAD00000) { Fail("NGX evaluate failed: 0x" + e.ToString("X") + " " + Native.Dlss_ResultString(e) + " lastError=" + Native.Dlss_LastError()); break; }
+                        if ((e & 0xFFF00000) == 0xBAD00000)
+                        {
+                            Fail((passthrough ? "passthrough evaluate failed: 0x" : "NGX evaluate failed: 0x")
+                                + e.ToString("X") + " " + Native.Dlss_ResultString(e) + " lastError=" + Native.Dlss_LastError());
+                            break;
+                        }
                     }
                     KeepCameraState();
                     GeoMarkerOverlay.Tick(cam, passthrough);   // gated (geoscape, curtain up, D3D11 or D3D12, no colour vision); never throws
@@ -304,7 +334,8 @@ namespace Renderforge
             RenderforgeMod.Instance?.Logger.LogError("DLSS off: " + why);
             wantMode = RenderforgeMode.Off;
             if (gen == Gen.Live || gen == Gen.Creating) BeginRelease();
-            if (why.StartsWith("Update threw") || why.StartsWith("callback threw")) broken = true;
+            if (why.StartsWith("Update threw") || why.StartsWith("callback threw") || why.StartsWith("passthrough evaluate failed")) broken = true;
+            FlushLevelSweep();
         }
 
         private void StartGeneration()
@@ -365,8 +396,8 @@ namespace Renderforge
             // D3D12SrgbViews (diagnostic) selects the other combination: the shim views the colour input as
             // *_UNORM_SRGB (the SDK decodes to linear - D3D12Owned.h Typed), the SDK writes LINEAR values into a UNORM
             // UAV (no sRGB UAV in D3D12), and outRT stays sRGB-tagged (Default) so Unity's present Blit encodes it.
-            liveSrgbViews = WantSrgbViews && !liveHalfColor;
-            var outRW = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12 && !liveSrgbViews ? RenderTextureReadWrite.Linear : RenderTextureReadWrite.Default;
+            liveSrgbViews = WantSrgbViews;
+            var outRW = Availability.IsD3D12 && !liveSrgbViews ? RenderTextureReadWrite.Linear : RenderTextureReadWrite.Default;
             // HalfColor: the present Blit reads linear FP16; whether Unity's D3D12 backbuffer write encodes it is for the
             // in-game check (if the frame comes out dark, a LinearToSRGB blit belongs here - not added blind).
             outRT = Make("DLSS out", outW, outH, liveHalfColor ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.ARGB32, true, outRW);
@@ -538,7 +569,10 @@ namespace Renderforge
             if (present != null) { Destroy(present.gameObject); present = null; }
             cbCopy?.Release(); cbEval?.Release(); cbPresent?.Release();
             cbCopy = cbEval = cbPresent = null;
-            foreach (var rt in new[] { colorRT, depthRT, mvRT, outRT }) if (rt != null) { rt.Release(); Destroy(rt); }
+            if (colorRT != null) { colorRT.Release(); Destroy(colorRT); }
+            if (depthRT != null) { depthRT.Release(); Destroy(depthRT); }
+            if (mvRT != null) { mvRT.Release(); Destroy(mvRT); }
+            if (outRT != null) { outRT.Release(); Destroy(outRT); }
             colorRT = depthRT = mvRT = outRT = null;
             colorPtr = depthPtr = mvPtr = outPtr = IntPtr.Zero;
         }
@@ -572,7 +606,8 @@ namespace Renderforge
                 cam.useJitteredProjectionMatrixForTransparentRendering = true;
 
                 int reset = resetNext || Diagnostics.ForceReset ? 1 : 0;   // ForceReset: NGX InReset / FSR reset / XeSS resetHistory every frame
-                Vector3 pos = cam.transform.position;
+                Transform ct = cam.transform;
+                Vector3 pos = ct.position;
                 // Camera cut = position jump or a relative FOV jump above FovCutFraction. Cinemachine blends and
                 // FrameModifier nudge the FOV every frame; resetting on each (Mathf.Approximately) shimmered the whole blend.
                 float fov = cam.fieldOfView;
@@ -634,8 +669,8 @@ namespace Renderforge
                     Matrix4x4 pr = GL.GetGPUProjectionMatrix(cam.nonJitteredProjectionMatrix, false);
                     pr.SetColumn(2, -pr.GetColumn(2));
                     RowVector(fgView, v); RowVector(fgProj, pr);
-                    Vector3 cp = cam.transform.position, cu = cam.transform.up, cr = cam.transform.right, cf = cam.transform.forward;
-                    fgCam[0] = cp.x; fgCam[1] = cp.y; fgCam[2] = cp.z; fgCam[3] = cu.x; fgCam[4] = cu.y; fgCam[5] = cu.z;
+                    Vector3 cu = ct.up, cr = ct.right, cf = ct.forward;
+                    fgCam[0] = pos.x; fgCam[1] = pos.y; fgCam[2] = pos.z; fgCam[3] = cu.x; fgCam[4] = cu.y; fgCam[5] = cu.z;
                     fgCam[6] = cr.x; fgCam[7] = cr.y; fgCam[8] = cr.z; fgCam[9] = cf.x; fgCam[10] = cf.y; fgCam[11] = cf.z;
                     // Jitter and MV scale: x as the upscalers get it (-jx, -renderW), y mirrored with the rows (the shim
                     // hands the generators row-flipped twins): +jy, +renderH.
@@ -672,9 +707,10 @@ namespace Renderforge
 
         private static bool WantMvJittered => Diagnostics.MvJittered;
         // D3D12 only: on D3D11 the SDK views Unity's sRGB resource directly (Device11.cpp) and the knob is a no-op.
-        private static bool WantSrgbViews => SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12 && Diagnostics.D3D12SrgbViews;
-        private static bool WantColorDesc => SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12 && Diagnostics.D3D12ColorDesc;
-        private static bool WantHalfColor => SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12 && Diagnostics.D3D12HalfColor;
+        // HalfColor wins over SrgbViews/ColorDesc: reflect that here so Gen.Live never loops recreating on conflicting knobs.
+        private static bool WantHalfColor => Availability.IsD3D12 && Diagnostics.D3D12HalfColor;
+        private static bool WantSrgbViews => Availability.IsD3D12 && !Diagnostics.D3D12HalfColor && Diagnostics.D3D12SrgbViews;
+        private static bool WantColorDesc => Availability.IsD3D12 && !Diagnostics.D3D12HalfColor && Diagnostics.D3D12ColorDesc;
         // FSR/XeSS have no NGX presets: 0 there, so a DLSS MODEL change never re-creates their features.
         private static int WantPreset => Upscalers.Running == UpscalerKind.DLSS
             ? DlssConfig.NgxPreset(RenderforgeMod.Instance?.Cfg?.DlssModel ?? DlssModel.Auto) : 0;

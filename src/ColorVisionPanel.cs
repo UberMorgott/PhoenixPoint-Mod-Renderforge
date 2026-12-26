@@ -39,8 +39,8 @@ namespace Renderforge
                 var go = UnityEngine.Object.Instantiate(src.gameObject, content);
                 go.name = PickerName;
                 picker = go.GetComponent<ArrowPickerController>();
-                GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("Colour vision", "Цветовое зрение").ToUpperInvariant());
             }
+            GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("Colour vision", "Цветовое зрение").ToUpperInvariant());
             picker.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
             picker.gameObject.SetActive(true);
             picker.Init(Labels.Length, Mathf.Clamp((int)cfg.ColorVision, 0, Labels.Length - 1), OnMode);
@@ -69,7 +69,7 @@ namespace Renderforge
             if (row != null) row.gameObject.SetActive(false);
         }
 
-        internal static void Clear() { picker = null; }
+        internal static void Clear() { GraphicsPanel.Detach(picker); picker = null; loggedError = false; }
 
         private static void OnMode(int index)
         {

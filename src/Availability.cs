@@ -14,17 +14,14 @@ namespace Renderforge
         private const int VendorNvidia = 0x10DE;   // PCI vendor ids, SystemInfo.graphicsDeviceVendorID
         private const int VendorIntel = 0x8086;
 
-        internal static GraphicsDeviceType Api { get { return SystemInfo.graphicsDeviceType; } }
-        internal static bool IsD3D11 { get { return Api == GraphicsDeviceType.Direct3D11; } }
-        internal static bool IsD3D12 { get { return Api == GraphicsDeviceType.Direct3D12; } }
-        internal static bool IsNvidia { get { return SystemInfo.graphicsDeviceVendorID == VendorNvidia; } }
-        internal static bool IsIntel { get { return SystemInfo.graphicsDeviceVendorID == VendorIntel; } }
+        internal static readonly GraphicsDeviceType Api = SystemInfo.graphicsDeviceType;
+        internal static readonly bool IsD3D11 = Api == GraphicsDeviceType.Direct3D11;
+        internal static readonly bool IsD3D12 = Api == GraphicsDeviceType.Direct3D12;
+        internal static readonly bool IsNvidia = SystemInfo.graphicsDeviceVendorID == VendorNvidia;
+        internal static readonly bool IsIntel = SystemInfo.graphicsDeviceVendorID == VendorIntel;
 
         /// <summary>Short name for the overlay: "D3D11" / "D3D12" / whatever Unity reports otherwise.</summary>
-        internal static string ApiName
-        {
-            get { return IsD3D11 ? "D3D11" : IsD3D12 ? "D3D12" : Api.ToString(); }
-        }
+        internal static readonly string ApiName = IsD3D11 ? "D3D11" : IsD3D12 ? "D3D12" : Api.ToString();
 
         /// <summary>D3D12 but Unity never called UnityPluginLoad (bit0 of Dlss_UnityIface): the shim was loaded from the mod
         /// folder, not from Plugins\x86_64 — Native.EnsureStaged has copied it there and a restart picks it up.</summary>
@@ -80,8 +77,9 @@ namespace Renderforge
                     if (!IsD3D12)
                         return DlssConfig.Loc("Requires DirectX 12 — switch Renderer", "Требуется DirectX 12 — переключите рендерер");
                     if (NeedsRestart) return RestartReason;
-                    // Post-only forces the EFFECTIVE mode Off whatever Cfg.Mode says (DlssDriver.Apply): no upscaler, no FG.
-                    if (RenderforgeMod.Instance == null || RenderforgeMod.Instance.Cfg.Mode == RenderforgeMode.Off || RenderforgeMod.PostOnly)
+                    // Post-only or Upscaler Off forces the EFFECTIVE mode Off whatever Cfg.Mode says (DlssDriver.Apply): no upscaler, no FG.
+                    if (RenderforgeMod.Instance == null || RenderforgeMod.Instance.Cfg.Upscaler == UpscalerKind.Off
+                        || RenderforgeMod.Instance.Cfg.Mode == RenderforgeMode.Off || RenderforgeMod.PostOnly)
                         return DlssConfig.Loc("Turn an upscaler on first", "Сначала включите апскейлер");
                     if (!Upscalers.FsrFgDllPresent && !Upscalers.XessFgDllsPresent && !Upscalers.SlDllsPresent)
                         return DlssConfig.Loc("DLL missing: no frame-generation runtime (AMD / Intel / NVIDIA pack)",

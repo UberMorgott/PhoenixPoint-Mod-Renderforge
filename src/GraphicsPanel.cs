@@ -23,6 +23,7 @@ namespace Renderforge
         private static ArrowPickerController picker;
         private static Slider sharp;
         private static Transform sharpValue;
+        private static Transform content;
 
         static void Postfix(UIModuleGraphicsOptionsPanel __instance)
         {
@@ -31,31 +32,25 @@ namespace Renderforge
                 var mod = RenderforgeMod.Instance;
                 var src = __instance.TextureQualityPicker;
                 if (mod == null || src == null) return;
-                var existing = src.transform.parent.Find(Name);
+                content = src.transform.parent;
+                var existing = content.Find(Name);
                 if (!mod.Cfg.ShowInGraphicsOptions)
                 {
                     Pickers.Reset();
-                    Pickers.Hide(src.transform.parent);
-                    if (existing != null) existing.gameObject.SetActive(false);
-                    var hidden = src.transform.parent.Find(SliderName);
-                    if (hidden != null) hidden.gameObject.SetActive(false);
-                    LutPanel.Hide(src.transform.parent);
-                    ColorVisionPanel.Hide(src.transform.parent);
-                    GradePanel.Hide(src.transform.parent);
-                    SceneStylePanel.Hide(src.transform.parent);
-                    QualityPanel.Hide(src.transform.parent);
+                    HideAll(content);
                     return;
                 }
+                mod.Cfg.Normalize();
                 // RENDERER / UPSCALER / FRAME GENERATION first; our quality row goes after the last of them.
                 Transform after = Pickers.Build(__instance);
                 if (existing != null) picker = existing.GetComponent<ArrowPickerController>();
                 else
                 {
-                    var go = UnityEngine.Object.Instantiate(src.gameObject, src.transform.parent);
+                    var go = UnityEngine.Object.Instantiate(src.gameObject, content);
                     go.name = Name;
                     picker = go.GetComponent<ArrowPickerController>();
-                    SetRaw(picker.Title, null, DlssConfig.Loc("Quality", "Качество").ToUpperInvariant());
                 }
+                SetRaw(picker.Title, null, DlssConfig.Loc("Quality", "Качество").ToUpperInvariant());
                 picker.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
                 picker.gameObject.SetActive(true);
                 int idx = LabelIndex(mod.Cfg.Mode);
@@ -76,16 +71,70 @@ namespace Renderforge
             }
         }
 
+        private static void HideAll(Transform parent)
+        {
+            if (parent == null) return;
+            Pickers.Hide(parent);
+            var existing = parent.Find(Name);
+            if (existing != null) existing.gameObject.SetActive(false);
+            var hidden = parent.Find(SliderName);
+            if (hidden != null) hidden.gameObject.SetActive(false);
+            LutPanel.Hide(parent);
+            ColorVisionPanel.Hide(parent);
+            GradePanel.Hide(parent);
+            SceneStylePanel.Hide(parent);
+            QualityPanel.Hide(parent);
+        }
+
+        internal static void Detach(ArrowPickerController p)
+        {
+            if (p == null) return;
+            p.Deinit();
+            p.gameObject.SetActive(false);
+        }
+
+        internal static void Detach(Slider s)
+        {
+            if (s == null) return;
+            s.onValueChanged.RemoveAllListeners();
+            if (s.transform.parent != null) s.transform.parent.gameObject.SetActive(false);
+        }
+
+        /// <summary>Detach listeners, hide added rows, and drop cached UI references on mod disable; the next panel Init rebuilds them.</summary>
+        internal static void Reset()
+        {
+            Detach(picker);
+            Detach(sharp);
+            if (content != null) HideAll(content);
+            picker = null;
+            sharp = null;
+            sharpValue = null;
+            content = null;
+            loggedError = false;
+        }
+
+        private static string QualityReason(DlssConfig cfg)
+        {
+            if (cfg.Upscaler == UpscalerKind.Off)
+                return DlssConfig.Loc("Turn an upscaler on first", "Сначала включите апскейлер");
+            string reason = Availability.Reason(Upscalers.ActiveFeature);
+            if (reason != null) return reason;
+            if (Upscalers.Resolve(cfg.Upscaler) == UpscalerKind.Off)
+                return DlssConfig.Loc("Turn an upscaler on first", "Сначала включите апскейлер");
+            return null;
+        }
+
         /// <summary>Repaints the quality row's label + grey from the config and Availability. Called after our own
         /// changes and by Pickers when the UPSCALER row moves.</summary>
         internal static void SyncQuality()
         {
             var mod = RenderforgeMod.Instance;
             if (picker == null || mod == null) return;
-            int idx = LabelIndex(mod.Cfg.Mode);
-            string reason = Availability.Reason(Upscalers.ActiveFeature);
-            Pickers.ReInit(picker, Labels.Length, idx, i => OnChanged(picker, i));
-            SetRaw(picker.CurrentItem, picker.CurrentItemText, Labels[idx]);
+            var labels = Labels;
+            int idx = LabelIndex(mod.Cfg.Mode, labels.Length);
+            string reason = QualityReason(mod.Cfg);
+            Pickers.ReInit(picker, labels.Length, idx, i => OnChanged(picker, i));
+            SetRaw(picker.CurrentItem, picker.CurrentItemText, labels[idx]);
             Grey(picker.CurrentItem.gameObject, reason != null);
             Tip(picker.CentralButton.gameObject, reason);
             SetSliderEnabled(RenderforgeMod.Available);   // NIS sharpen runs in every generation, Mode Off and post-only included
@@ -93,11 +142,15 @@ namespace Renderforge
 
         /// <summary>Row index for a config mode. UltraQuality/UltraQualityPlus exist only in XeSS's label set; on
         /// DLSS/FSR the shim runs them as Quality (ToNgxQuality / ToFfxQuality `default`), so the label says so too.</summary>
-        private static int LabelIndex(RenderforgeMode mode)
+        private static int LabelIndex(RenderforgeMode mode) => LabelIndex(mode, Labels.Length);
+
+        private static int LabelIndex(RenderforgeMode mode, int labelCount)
         {
             int idx = (int)mode;
-            if (idx >= Labels.Length) return (int)RenderforgeMode.Quality;
-            return idx < 0 ? 0 : idx;
+            if (idx < 0) return 0;
+            if (idx >= labelCount)
+                return Enum.IsDefined(typeof(RenderforgeMode), mode) ? (int)RenderforgeMode.Quality : 0;
+            return idx;
         }
 
         private static void OnChanged(ArrowPickerController target, int i)
@@ -106,14 +159,18 @@ namespace Renderforge
             {
                 var mod = RenderforgeMod.Instance;
                 if (mod == null) return;
-                if (Availability.Reason(Upscalers.ActiveFeature) != null)
+                var labels = Labels;
+                int safe = DlssConfig.ClampIndex(i, labels.Length, 0);
+                string reason = QualityReason(mod.Cfg);
+                if (reason != null)
                 {
-                    // Not usable on this API/GPU: show the choice greyed, write nothing.
-                    SetRaw(target.CurrentItem, target.CurrentItemText, Labels[i]);
+                    // Not usable on this API/GPU (or Upscaler == Off): show the choice greyed, write nothing.
+                    SetRaw(target.CurrentItem, target.CurrentItemText, labels[safe]);
                     Grey(target.CurrentItem.gameObject, true);
+                    Tip(target.CentralButton.gameObject, reason);
                     return;
                 }
-                RenderforgeMod.SetMode(((RenderforgeMode)i).ToString(), Diagnostics.View.ToString());
+                RenderforgeMod.SetMode(((RenderforgeMode)safe).ToString(), Diagnostics.View.ToString());
                 RenderforgeMod.SaveConfig();
                 SyncQuality();
             }
@@ -196,12 +253,8 @@ namespace Renderforge
         {
             if (sharp == null) return;
             sharp.interactable = on;
-            foreach (var go in new[] { sharp.gameObject, sharpValue != null ? sharpValue.gameObject : null })
-            {
-                if (go == null) continue;
-                var cg = go.GetComponent<CanvasGroup>() ?? go.AddComponent<CanvasGroup>();
-                cg.alpha = on ? 1f : 0.35f;
-            }
+            Grey(sharp.gameObject, !on);
+            if (sharpValue != null) Grey(sharpValue.gameObject, !on);
         }
 
         /// <summary>I2 Localize (Localize.cs:122 OnEnable / :336 SetTerm) overwrites the Text with a term lookup, and a

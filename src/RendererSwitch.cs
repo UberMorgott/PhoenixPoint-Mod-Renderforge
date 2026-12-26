@@ -18,6 +18,9 @@ namespace Renderforge
         private const string DoorstopInitialized = "DOORSTOP_INITIALIZED";
         private const string DoorstopDisable = "DOORSTOP_DISABLE";
         private const string RestartMarker = "RENDERFORGE_RENDERER_RESTART";
+        private const string RestartExeEnv = "RENDERFORGE_RESTART_EXE";
+        private const string RestartDirEnv = "RENDERFORGE_RESTART_DIR";
+        private const string RestartArgsEnv = "RENDERFORGE_RESTART_ARGS";
 
         internal static RendererMode Running
         {
@@ -80,15 +83,37 @@ namespace Renderforge
             Check(a11 == "-mods -logFile \"C:\\a b\\log.txt\"", a11);
             Check(a12 == "-mods -logFile \"C:\\a b\\log.txt\" -force-d3d12", a12);
             Check(BuildArgs(new[] { "exe", "-force-d3d12" }, true).Length == 1, "dup flag");
+            Check(Quote("C:\\a b\\") == "\"C:\\a b\\\\\"", "trailing backslash");
+            Check(Quote("a\\\"b") == "\"a\\\\\\\"b\"", "backslash before quote");
 
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.UseShellExecute = false;
-            psi.EnvironmentVariables[DoorstopInitialized] = "TRUE";
-            psi.EnvironmentVariables[DoorstopDisable] = "TRUE";
-            PrepareChildEnvironment(psi);
-            Check(psi.EnvironmentVariables[DoorstopInitialized] == null, "Doorstop initialized leaked");
-            Check(psi.EnvironmentVariables[DoorstopDisable] == null, "Doorstop disable leaked");
+            ProcessStartInfo doorstop = new ProcessStartInfo { UseShellExecute = false };
+            doorstop.EnvironmentVariables[DoorstopInitialized] = "TRUE";
+            doorstop.EnvironmentVariables[DoorstopDisable] = "TRUE";
+            PrepareChildEnvironment(doorstop);
+            Check(!doorstop.EnvironmentVariables.ContainsKey(DoorstopInitialized), "Doorstop initialized leaked");
+            Check(!doorstop.EnvironmentVariables.ContainsKey(DoorstopDisable), "Doorstop disable leaked");
+            Check(doorstop.EnvironmentVariables[RestartMarker] == "1", "restart marker missing");
+
+            string trickyDir = "D:\\John\u2019s 'Quoted' \"Games\"\\Phoenix Point";
+            string trickyExe = trickyDir + "\\PhoenixPointWin64.exe";
+            string trickyArgs = "-mods -logFile \"D:\\John\u2019s 'Quoted'\\log.txt\" -force-d3d12";
+            ProcessStartInfo psi = BuildRestartStartInfo(trickyExe, trickyDir, trickyArgs, 12345);
+            Check(!psi.UseShellExecute, "UseShellExecute must be false");
+            Check(!psi.EnvironmentVariables.ContainsKey(DoorstopInitialized), "Doorstop initialized leaked");
+            Check(!psi.EnvironmentVariables.ContainsKey(DoorstopDisable), "Doorstop disable leaked");
             Check(psi.EnvironmentVariables[RestartMarker] == "1", "restart marker missing");
+            Check(psi.EnvironmentVariables[RestartExeEnv] == trickyExe, "restart exe env mismatch");
+            Check(psi.EnvironmentVariables[RestartDirEnv] == trickyDir, "restart dir env mismatch");
+            Check(psi.EnvironmentVariables[RestartArgsEnv] == trickyArgs, "restart args env mismatch");
+            int encIdx = psi.Arguments.IndexOf("-EncodedCommand ", StringComparison.Ordinal);
+            Check(encIdx >= 0, "missing -EncodedCommand");
+            string decoded = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(psi.Arguments.Substring(encIdx + 16)));
+            Check(decoded.IndexOf("Wait-Process -Id 12345", StringComparison.Ordinal) >= 0, "missing Wait-Process");
+            Check(decoded.IndexOf(trickyExe, StringComparison.Ordinal) < 0, "exe interpolated into script");
+            Check(decoded.IndexOf('\u2019') < 0, "typographic quote in script");
+
+            ProcessStartInfo noArgs = BuildRestartStartInfo(trickyExe, trickyDir, "", 12345);
+            Check(!noArgs.EnvironmentVariables.ContainsKey(RestartArgsEnv), "empty args should clear env");
         }
 
         private static void Check(bool ok, string what)
@@ -96,14 +121,24 @@ namespace Renderforge
             if (!ok) throw new InvalidOperationException("RendererSwitch.SelfTest failed: " + what);
         }
 
-        /// <summary>MSVC argv rules: quote on whitespace/quotes, embedded " becomes \", a trailing backslash
-        /// is doubled so it cannot escape the closing quote.</summary>
+        /// <summary>MSVC argv rules: quote on empty/whitespace/quotes; double runs of backslashes before " or the closing quote.</summary>
         private static string Quote(string a)
         {
-            if (a.IndexOf(' ') < 0 && a.IndexOf('"') < 0) return a;
-            string s = a.Replace("\"", "\\\"");
-            if (s.EndsWith("\\")) s += "\\";
-            return "\"" + s + "\"";
+            if (a == null) return "\"\"";
+            if (a.Length > 0 && a.IndexOf(' ') < 0 && a.IndexOf('\t') < 0 && a.IndexOf('"') < 0) return a;
+            var sb = new System.Text.StringBuilder(a.Length + 4);
+            sb.Append('"');
+            int slashes = 0;
+            for (int i = 0; i < a.Length; i++)
+            {
+                char c = a[i];
+                if (c == '\\') { slashes++; }
+                else if (c == '"') { sb.Append('\\', slashes * 2 + 1).Append('"'); slashes = 0; }
+                else { if (slashes > 0) { sb.Append('\\', slashes); slashes = 0; } sb.Append(c); }
+            }
+            if (slashes > 0) sb.Append('\\', slashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         /// <summary>PPCLI check without restarting anything:
@@ -111,6 +146,29 @@ namespace Renderforge
         public static string Preview(bool want12)
         {
             return ExePath() + " " + Args(want12);
+        }
+
+        /// <summary>Build the waiting PowerShell ProcessStartInfo. Values pass through child environment variables
+        /// instead of script string literals so ASCII quotes and Unicode typographic quotes (e.g. U+2019) never reach
+        /// the PowerShell lexer.</summary>
+        internal static ProcessStartInfo BuildRestartStartInfo(string exe, string dir, string args, int pid)
+        {
+            string script = "Wait-Process -Id " + pid + " -ErrorAction SilentlyContinue; "
+                + "$e = $env:" + RestartExeEnv + "; $d = $env:" + RestartDirEnv + "; $a = $env:" + RestartArgsEnv + "; "
+                + "Remove-Item Env:" + RestartExeEnv + ",Env:" + RestartDirEnv + ",Env:" + RestartArgsEnv + " -ErrorAction SilentlyContinue; "
+                + "if ($a) { Start-Process -FilePath $e -WorkingDirectory $d -ArgumentList $a } else { Start-Process -FilePath $e -WorkingDirectory $d }";
+            string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
+                "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded);
+            psi.WorkingDirectory = dir;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            PrepareChildEnvironment(psi);
+            psi.EnvironmentVariables[RestartExeEnv] = exe ?? "";
+            psi.EnvironmentVariables[RestartDirEnv] = dir ?? "";
+            if (!string.IsNullOrEmpty(args)) psi.EnvironmentVariables[RestartArgsEnv] = args;
+            else psi.EnvironmentVariables.Remove(RestartArgsEnv);
+            return psi;
         }
 
         public static string Restart(bool want12)
@@ -124,16 +182,14 @@ namespace Renderforge
             // Windows PowerShell waits for THIS pid to exit, then starts the new game (verified: new process
             // appears ~1 s after Application.Quit, no console flash with CreateNoWindow).
             string dir = Path.GetDirectoryName(exe);
-            string start = "Start-Process -FilePath '" + exe + "' -WorkingDirectory '" + dir + "'"
-                         + (args.Length > 0 ? " -ArgumentList '" + args + "'" : "");
-            string script = "Wait-Process -Id " + Process.GetCurrentProcess().Id + " -ErrorAction SilentlyContinue; " + start;
-            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
-                "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + script + "\"");
-            psi.WorkingDirectory = dir;
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            PrepareChildEnvironment(psi);
-            Process.Start(psi);
+            ProcessStartInfo psi = BuildRestartStartInfo(exe, dir, args, Process.GetCurrentProcess().Id);
+            Process proc = Process.Start(psi);
+            if (proc == null)
+            {
+                if (RenderforgeMod.Instance != null)
+                    RenderforgeMod.Instance.Logger.LogError("Renderforge restart failed: Process.Start returned null");
+                return "restart failed";
+            }
             Application.Quit();
             return exe + " " + args;
         }

@@ -28,17 +28,29 @@ namespace Renderforge
 
         private enum Kind : byte { Skip, Normal, Ui }
         private static readonly Dictionary<int, Kind> seen = new Dictionary<int, Kind>();
-        // Values every classified Normal / Ui texture carries right now (NaN = nothing written yet).
-        private static float writtenBias = float.NaN, writtenUi = float.NaN;
+        // Non-zero original mipMapBias captured before the mod first touches a texture (vanilla textures are 0, so this stays empty).
+        private static readonly Dictionary<int, float> origNonZero = new Dictionary<int, float>();
+        // Inputs the last Sweep wrote (NaN = nothing written yet): UI bias depends on bias, uiBias, and UiPin.
+        private static float writtenBias = float.NaN, writtenUiPin = float.NaN;
+        private static bool writtenUiPinOn;
         private static int lastSpriteCount = -1;   // Sprite count at the last sweep (-1 = none yet)
 
+        private static float Orig(int id)
+        {
+            float v;
+            return origNonZero.Count > 0 && origNonZero.TryGetValue(id, out v) ? v : 0f;
+        }
+
         /// <summary>Idempotent: sweeps only when the effective bias changes.</summary>
-        public static void Apply(float bias)
+        public static void Apply(float bias) => ApplyAndCheck(bias);
+
+        internal static bool ApplyAndCheck(float bias)
         {
             wanted = bias;
             float eff = Enabled ? wanted : 0f;
-            if (Mathf.Approximately(eff, current)) return;
+            if (Mathf.Approximately(eff, current)) return false;
             Sweep(eff, false);
+            return true;
         }
 
         /// <summary>Same bias again, for textures loaded after the last sweep (level start). No-op at 0 unless the UI pin is on.</summary>
@@ -51,8 +63,23 @@ namespace Renderforge
 
         public static string SetEnabled(bool on) { Enabled = on; Apply(wanted); return "mipbias enabled=" + Enabled + " current=" + current.ToString("F3"); }
 
-        /// <summary>Sprite_Create_Patch pinned this texture: it is a UI texture from now on (a later bias change keeps the pin).</summary>
-        internal static void MarkUi(Texture2D t) { if (!ReferenceEquals(t, null)) seen[t.GetInstanceID()] = Kind.Ui; }
+        /// <summary>Sprite_Create_Patch: capture original bias before first write, mark as UI, and apply current UI pin.</summary>
+        internal static void PinUi(Texture2D t)
+        {
+            if (ReferenceEquals(t, null)) return;
+            int id = t.GetInstanceID();
+            Kind k;
+            if (!seen.TryGetValue(id, out k))
+            {
+                float origBias = t.mipMapBias;
+                if (origBias != 0f) origNonZero[id] = origBias;
+            }
+            else if (k == Kind.Skip) return;
+            seen[id] = Kind.Ui;
+            float orig = Orig(id);
+            float ui = float.IsNaN(writtenUiPin) ? CurrentUiBias : writtenUiPin;
+            t.mipMapBias = UiPin ? Mathf.Min(orig + current, ui) : orig + current;
+        }
 
         private static void Sweep(float bias, bool full)
         {
@@ -62,16 +89,16 @@ namespace Renderforge
                 var sw = Stopwatch.StartNew();
                 var all = Resources.FindObjectsOfTypeAll<Texture2D>();
                 if (!sampled) { sampled = true; log?.LogInfo("MipBias: originals max|bias|=" + SampleMax(all).ToString("F3") + " over " + Math.Min(20, all.Length) + " sampled"); }
-                if (full) { seen.Clear(); writtenBias = writtenUi = float.NaN; }
+                if (full) { writtenBias = writtenUiPin = float.NaN; lastSpriteCount = -1; }
                 float uiBias = UiPin ? Mathf.Min(0f, Mathf.Log(UiScale(), 2f)) : 0f;
                 CurrentUiBias = Mathf.Min(bias, uiBias);
-                bool rewriteNormal = !(bias == writtenBias), rewriteUi = !(CurrentUiBias == writtenUi);   // NaN-safe
-                // A texture classified Normal can get its Sprite later (serialized / asset-bundle sprites never pass
-                // Sprite_Create_Patch): when the Sprite count changed since the last sweep, re-test cached Normals.
-                var sprites = Resources.FindObjectsOfTypeAll<Sprite>();
-                bool spritesChanged = sprites.Length != lastSpriteCount;
-                lastSpriteCount = sprites.Length;
-                HashSet<Texture2D> ui = null;   // built only when an unseen texture needs classifying, or sprites changed
+                bool rewriteNormal = !(bias == writtenBias);   // NaN-safe
+                bool rewriteUi = rewriteNormal || !(uiBias == writtenUiPin) || UiPin != writtenUiPinOn;
+                // Skip the Sprite scan entirely when UiPin is off (no texture is pinned to UI mip 0).
+                Sprite[] sprites = UiPin ? Resources.FindObjectsOfTypeAll<Sprite>() : null;
+                bool spritesChanged = UiPin && sprites.Length != lastSpriteCount;
+                lastSpriteCount = UiPin ? sprites.Length : -1;
+                HashSet<Texture2D> ui = null;   // built only when UiPin is on and an unseen texture needs classifying, or sprites changed
                 int n = 0, nUi = 0, skipped = 0, added = 0, kept = 0, promoted = 0;
                 foreach (var t in all)
                 {
@@ -80,25 +107,59 @@ namespace Renderforge
                     Kind k;
                     if (seen.TryGetValue(id, out k))
                     {
+                        if (k == Kind.Skip) { skipped++; continue; }
+                        if (full)
+                        {
+                            if (UiPin)
+                            {
+                                if (ui == null) ui = UiTextures(sprites);
+                                k = ui.Contains(t) ? Kind.Ui : Kind.Normal;
+                            }
+                            else k = Kind.Normal;
+                            seen[id] = k;
+                            float orig = Orig(id);
+                            t.mipMapBias = k == Kind.Ui ? Mathf.Min(orig + bias, uiBias) : orig + bias;
+                            n++;
+                            if (k == Kind.Ui) nUi++;
+                            continue;
+                        }
                         if (k == Kind.Normal && spritesChanged)
                         {
                             if (ui == null) ui = UiTextures(sprites);
-                            if (ui.Contains(t)) { seen[id] = k = Kind.Ui; t.mipMapBias = CurrentUiBias; n++; nUi++; promoted++; continue; }
+                            if (ui.Contains(t))
+                            {
+                                seen[id] = k = Kind.Ui;
+                                float orig = Orig(id);
+                                t.mipMapBias = Mathf.Min(orig + bias, uiBias);
+                                n++; nUi++; promoted++;
+                                continue;
+                            }
                         }
-                        if (k == Kind.Skip) skipped++;
-                        else if (k == Kind.Normal && rewriteNormal) { t.mipMapBias = bias; n++; }
-                        else if (k == Kind.Ui && rewriteUi) { t.mipMapBias = CurrentUiBias; n++; nUi++; }
+                        if (k == Kind.Normal && rewriteNormal) { t.mipMapBias = Orig(id) + bias; n++; }
+                        else if (k == Kind.Ui && rewriteUi)
+                        {
+                            float orig = Orig(id);
+                            t.mipMapBias = UiPin ? Mathf.Min(orig + bias, uiBias) : orig + bias;
+                            n++; nUi++;
+                        }
                         else kept++;
                         continue;
                     }
                     if (t == null || t.mipmapCount <= 1 || Skip(t.name)) { seen[id] = Kind.Skip; skipped++; continue; }
-                    if (ui == null) ui = UiTextures(sprites);
-                    k = ui.Contains(t) ? Kind.Ui : Kind.Normal;
+                    float origBias = t.mipMapBias;
+                    if (origBias != 0f) origNonZero[id] = origBias;
+                    if (UiPin)
+                    {
+                        if (ui == null) ui = UiTextures(sprites);
+                        k = ui.Contains(t) ? Kind.Ui : Kind.Normal;
+                    }
+                    else k = Kind.Normal;
                     seen[id] = k;
-                    t.mipMapBias = k == Kind.Ui ? CurrentUiBias : bias; n++; added++;
+                    t.mipMapBias = k == Kind.Ui ? Mathf.Min(origBias + bias, uiBias) : origBias + bias;
+                    n++; added++;
                     if (k == Kind.Ui) nUi++;
                 }
-                writtenBias = bias; writtenUi = CurrentUiBias;
+                writtenBias = bias; writtenUiPin = uiBias; writtenUiPinOn = UiPin;
                 current = bias;
                 // More cached ids than live textures = ids of textures a level unloaded: drop them (the level-start sweep).
                 int pruned = 0;
@@ -108,7 +169,7 @@ namespace Renderforge
                     foreach (var t in all) if (!ReferenceEquals(t, null)) live.Add(t.GetInstanceID());
                     var dead = new List<int>();
                     foreach (var id in seen.Keys) if (!live.Contains(id)) dead.Add(id);
-                    foreach (var id in dead) seen.Remove(id);
+                    foreach (var id in dead) { seen.Remove(id); origNonZero.Remove(id); }
                     pruned = dead.Count;
                 }
                 log?.LogInfo("MipBias: bias=" + bias.ToString("F3") + " applied to " + n + " textures (ui=" + CurrentUiBias.ToString("F3") + " on " + nUi + " sprite textures, new " + added + ", promoted " + promoted + ", unchanged " + kept + ", skipped " + skipped + ", pruned " + pruned + (full ? ", full" : "") + ") in " + sw.ElapsedMilliseconds + " ms");

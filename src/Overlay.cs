@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Rendering.PostProcessing;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 namespace Renderforge
@@ -29,21 +30,29 @@ namespace Renderforge
 
         private RectTransform box;
         private Text text;
+        private bool usedFallbackFont;
         private OverlayCorner corner;
         private float scale = 1f;
         private int placedH;
         private float sinceRefresh;
-        private readonly Queue<float> dts = new Queue<float>();
+        private readonly Queue<float> dts = new Queue<float>(256);
         private float dtSum;
+        private readonly System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
 
         public static void Apply(DlssConfig cfg)
         {
             if (!cfg.ShowOverlay) { if (inst != null) inst.gameObject.SetActive(false); return; }
             if (inst == null) Create();
+            else if (inst.usedFallbackFont) inst.TryUpgradeFont();
             inst.corner = cfg.OverlayPosition;
             inst.scale = Mathf.Clamp(cfg.OverlayScale, 0.5f, 3f);
             inst.placedH = 0;                // re-place on next Update
             inst.gameObject.SetActive(true);
+        }
+
+        internal static void RefreshFont()
+        {
+            if (inst != null && inst.usedFallbackFont) inst.TryUpgradeFont();
         }
 
         public static void Destroy()
@@ -79,33 +88,62 @@ namespace Renderforge
             inst.text.alignment = TextAnchor.UpperLeft;
             inst.text.horizontalOverflow = HorizontalWrapMode.Overflow;
             inst.text.verticalOverflow = VerticalWrapMode.Overflow;
-            inst.text.font = HudFont();
+            var font = FindHudFont(inst.text);
+            if (font != null) inst.text.font = font;
+            else
+            {
+                inst.text.font = Resources.GetBuiltinResource<Font>("Arial.ttf");
+                inst.usedFallbackFont = true;
+                SceneManager.sceneLoaded += inst.OnSceneLoaded;
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (usedFallbackFont) SceneManager.sceneLoaded -= OnSceneLoaded;
+        }
+
+        private void OnSceneLoaded(Scene scene, LoadSceneMode mode) => TryUpgradeFont();
+
+        private void TryUpgradeFont()
+        {
+            if (!usedFallbackFont || text == null) return;
+            var font = FindHudFont(text);
+            if (font == null) return;
+            text.font = font;
+            usedFallbackFont = false;
+            SceneManager.sceneLoaded -= OnSceneLoaded;
         }
 
         // Mono's FileVersionInfo returns an empty FileVersion for a native DLL (seen live), so read VERSIONINFO via version.dll.
         [DllImport("version.dll", CharSet = CharSet.Unicode)] static extern int GetFileVersionInfoSizeW(string file, out int handle);
         [DllImport("version.dll", CharSet = CharSet.Unicode)] static extern bool GetFileVersionInfoW(string file, int handle, int len, byte[] data);
-        [DllImport("version.dll", CharSet = CharSet.Unicode)] static extern bool VerQueryValueW(byte[] data, string sub, out System.IntPtr value, out uint len);
+        [DllImport("version.dll", CharSet = CharSet.Unicode)] static extern bool VerQueryValueW(System.IntPtr data, string sub, out System.IntPtr value, out uint len);
 
         private static string NativeFileVersion(string path)
         {
+            GCHandle pin = default(GCHandle);
             try
             {
                 int size = GetFileVersionInfoSizeW(path, out _);
+                if (size <= 0) return "?";
                 var data = new byte[size];
-                if (size == 0 || !GetFileVersionInfoW(path, 0, size, data) || !VerQueryValueW(data, "\\", out var p, out _)) return "?";
+                if (!GetFileVersionInfoW(path, 0, size, data)) return "?";
+                pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+                if (!VerQueryValueW(pin.AddrOfPinnedObject(), "\\", out var p, out uint len) || p == System.IntPtr.Zero || len < 16) return "?";
                 // VS_FIXEDFILEINFO: dwFileVersionMS at +8, dwFileVersionLS at +12.
                 uint ms = (uint)Marshal.ReadInt32(p, 8), ls = (uint)Marshal.ReadInt32(p, 12);
                 return (ms >> 16) + "." + (ms & 0xFFFF) + "." + (ls >> 16) + "." + (ls & 0xFFFF);
             }
             catch { return "?"; }
+            finally { if (pin.IsAllocated) pin.Free(); }
         }
 
-        private static Font HudFont()
+        private static Font FindHudFont(Text ignore)
         {
-            foreach (var t in Resources.FindObjectsOfTypeAll<Text>())
-                if (t.font != null) return t.font;
-            return Resources.GetBuiltinResource<Font>("Arial.ttf");
+            foreach (var t in UnityEngine.Object.FindObjectsOfType<Text>())
+                if (t != ignore && t.font != null) return t.font;
+            return null;
         }
 
         private void Place()
@@ -136,46 +174,124 @@ namespace Renderforge
 
             var d = DlssDriver.Instance;
             bool live = d != null && d.IsLive && !d.Passthrough;
-            string mode, aa;
+            FgFps = FrameGen.Live ? Native.Fg_PresentedFps() : 0;
+            float avg = dtSum / dts.Count;
+            int baseFps = avg > 1e-5f ? Mathf.RoundToInt(1f / avg) : 0;
+            string dlssReason = live || Availability.NeedsRestart || Upscalers.Wanted == UpscalerKind.Off
+                ? null : Availability.Reason(Upscalers.ActiveFeature);
+            string fgReason = FrameGen.Live ? null : Availability.Reason(Feature.FrameGen);
+
+            sb.Length = 0;
+            sb.Append("Renderer: ").Append(Availability.ApiName);
+            sb.Append("\nUpscaler: ");
+            if (live) sb.Append(Upscalers.RunningName(NvngxVersion));
+            else if (Availability.NeedsRestart) sb.Append("off (restart required)");
+            else
+            {
+                sb.Append("off");
+                if (dlssReason != null) sb.Append(" (").Append(dlssReason).Append(')');
+            }
+            sb.Append("\nMode: ");
             if (live)
             {
-                bool sameRes = d.RenderW == d.OutW && d.RenderH == d.OutH;   // DLAA: no upscale, show one resolution
-                mode = d.LiveMode + (d.LiveMode == RenderforgeMode.Auto ? "/" + QualityName(d.Quality) : "")
-                     + " (" + (sameRes ? "" : d.RenderW + "x" + d.RenderH + " -> ") + d.OutW + "x" + d.OutH + ")";
-                aa = Upscalers.Running == UpscalerKind.FSR ? "FSR" : Upscalers.Running == UpscalerKind.XeSS ? "XeSS" : "DLSS";
+                sb.Append(ModeName(d.LiveMode));
+                if (d.LiveMode == RenderforgeMode.Auto) sb.Append('/').Append(QualityName(d.Quality));
+                sb.Append(" (");
+                if (d.RenderW != d.OutW || d.RenderH != d.OutH) sb.Append(d.RenderW).Append('x').Append(d.RenderH).Append(" -> ");
+                sb.Append(d.OutW).Append('x').Append(d.OutH).Append(')');
+            }
+            else sb.Append("Off");
+            sb.Append("\nAA: ");
+            if (live) sb.Append(Upscalers.Running == UpscalerKind.FSR ? "FSR" : Upscalers.Running == UpscalerKind.XeSS ? "XeSS" : "DLSS");
+            else sb.Append(AaName(d != null ? d.Layer : null));
+            sb.Append("\nFG: ");
+            if (FrameGen.Live)
+            {
+                sb.Append(FrameGen.ProviderName(FrameGen.Provider)).Append(' ');
+                var cfg = RenderforgeMod.Instance != null ? RenderforgeMod.Instance.Cfg : null;
+                sb.Append(Native.Fg_Caps() != 0 && cfg != null ? FgMultName(cfg.FrameGen) : "?");
             }
             else
             {
-                mode = "Off";
-                var l = d != null ? d.Layer : null;
-                aa = l == null || l.antialiasingMode == PostProcessLayer.Antialiasing.None ? "none"
-                   : l.antialiasingMode == PostProcessLayer.Antialiasing.SubpixelMorphologicalAntialiasing ? "SMAA" : l.antialiasingMode.ToString();
+                sb.Append("off");
+                if (fgReason != null) sb.Append(" (").Append(fgReason).Append(')');
             }
-            FgFps = FrameGen.Live ? Native.Fg_PresentedFps() : 0;
-            float avg = dtSum / dts.Count;
-            string dlssReason = Availability.Reason(Upscalers.ActiveFeature);
-            string fps = "FPS: " + Mathf.RoundToInt(1f / avg)
-                       + (FgFps > 0 ? " / " + FgFps : "")
-                       + " (" + (avg * 1000f).ToString("F1") + " ms)";
-            text.text = "Renderer: " + Availability.ApiName
-                      + "\nUpscaler: " + (live ? Upscalers.RunningName(NvngxVersion)
-                                          : Availability.NeedsRestart ? "off (restart required)"
-                                          : "off" + (dlssReason != null ? " (" + dlssReason + ")" : ""))
-                      + "\nMode: " + mode
-                      + "\nAA: " + aa
-                      + "\nFG: " + (FrameGen.Live
-                            ? FrameGen.ProviderName(FrameGen.Provider) + " " + (Native.Fg_Caps() != 0 ? RenderforgeMod.Instance.Cfg.FrameGen.ToString().Replace("X", "") + "x" : "?")
-                            : "off" + (Availability.Reason(Feature.FrameGen) != null ? " (" + Availability.Reason(Feature.FrameGen) + ")" : ""))
-                      + "\n" + fps
-                      + (live && Availability.IsD3D12 && RenderforgeMod.Available ? "\nGPU: " + GpuLine() : "");
+            sb.Append("\nFPS: ").Append(baseFps);
+            if (FgFps > 0) sb.Append(" / ").Append(FgFps);
+            sb.Append(" (");
+            AppendFixed(sb, avg * 1000f, 1);
+            sb.Append(" ms)");
+            if (live && Availability.IsD3D12 && RenderforgeMod.Available)
+            {
+                sb.Append("\nGPU: ");
+                AppendGpuLine(sb);
+            }
+            text.text = sb.ToString();
             box.sizeDelta = new Vector2(text.preferredWidth + 2f * Pad, text.preferredHeight + 2f * Pad);
         }
 
         /// <summary>D3D12 evaluate-list timings (Dlss_Timings, ~60-frame averages): "in 0.12 eval 0.85 out 0.10 ms, wait 0.03 ms".</summary>
-        private static string GpuLine()
+        private static void AppendGpuLine(System.Text.StringBuilder dst)
         {
             float ci, ev, co, rw; Native.Dlss_Timings(out ci, out ev, out co, out rw);
-            return "in " + ci.ToString("F2") + " eval " + ev.ToString("F2") + " out " + co.ToString("F2") + " ms, wait " + rw.ToString("F2") + " ms";
+            dst.Append("in "); AppendFixed(dst, ci, 2);
+            dst.Append(" eval "); AppendFixed(dst, ev, 2);
+            dst.Append(" out "); AppendFixed(dst, co, 2);
+            dst.Append(" ms, wait "); AppendFixed(dst, rw, 2);
+            dst.Append(" ms");
+        }
+
+        private static void AppendFixed(System.Text.StringBuilder dst, float v, int decimals)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v)) { dst.Append('0'); return; }
+            int scale = decimals == 1 ? 10 : 100;
+            int scaled = Mathf.RoundToInt(v * scale);
+            if (scaled < 0) { dst.Append('-'); scaled = -scaled; }
+            dst.Append(scaled / scale).Append('.');
+            int frac = scaled % scale;
+            if (decimals == 2 && frac < 10) dst.Append('0');
+            dst.Append(frac);
+        }
+
+        private static string ModeName(RenderforgeMode m)
+        {
+            switch (m)
+            {
+                case RenderforgeMode.Off: return "Off";
+                case RenderforgeMode.Auto: return "Auto";
+                case RenderforgeMode.DLAA: return "DLAA";
+                case RenderforgeMode.Quality: return "Quality";
+                case RenderforgeMode.Balanced: return "Balanced";
+                case RenderforgeMode.Performance: return "Performance";
+                case RenderforgeMode.UltraPerformance: return "UltraPerformance";
+                case RenderforgeMode.UltraQuality: return "UltraQuality";
+                case RenderforgeMode.UltraQualityPlus: return "UltraQualityPlus";
+                default: return "Off";
+            }
+        }
+
+        private static string FgMultName(FrameGenMode m)
+        {
+            switch (m)
+            {
+                case FrameGenMode.X2: return "2x";
+                case FrameGenMode.X3: return "3x";
+                case FrameGenMode.X4: return "4x";
+                default: return "off";
+            }
+        }
+
+        private static string AaName(PostProcessLayer l)
+        {
+            if (l == null) return "none";
+            switch (l.antialiasingMode)
+            {
+                case PostProcessLayer.Antialiasing.None: return "none";
+                case PostProcessLayer.Antialiasing.SubpixelMorphologicalAntialiasing: return "SMAA";
+                case PostProcessLayer.Antialiasing.FastApproximateAntialiasing: return "FXAA";
+                case PostProcessLayer.Antialiasing.TemporalAntialiasing: return "TAA";
+                default: return "none";
+            }
         }
 
         private static string QualityName(int q)

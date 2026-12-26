@@ -42,18 +42,24 @@ namespace Renderforge
         internal static bool Sampling;
         private static readonly float[] frameTimes = new float[16384];
         private static int frameTimeCount;
-        private static float sampleStart;
+        private static float sampleStart, sampleEnd;
 
-        internal static void SampleFrame(float dt) { if (frameTimeCount < frameTimes.Length) frameTimes[frameTimeCount++] = dt; }
+        internal static void SampleFrame(float dt)
+        {
+            if (frameTimeCount >= frameTimes.Length) { Sampling = false; return; }
+            frameTimes[frameTimeCount++] = dt;
+            if (frameTimeCount == frameTimes.Length) { sampleEnd = UnityEngine.Time.realtimeSinceStartup; Sampling = false; }
+        }
 
         /// <summary>start = true: clear and record; false: stop and report base-frame count, fps and frame-time percentiles (ms).</summary>
         internal static string FrameStats(bool start)
         {
-            if (start) { frameTimeCount = 0; sampleStart = UnityEngine.Time.realtimeSinceStartup; Sampling = true; return "sampling"; }
+            if (start) { frameTimeCount = 0; sampleStart = sampleEnd = UnityEngine.Time.realtimeSinceStartup; Sampling = true; return "sampling"; }
+            float end = Sampling ? UnityEngine.Time.realtimeSinceStartup : sampleEnd;
             Sampling = false;
             int n = frameTimeCount;
             if (n == 0) return "frames=0";
-            float span = UnityEngine.Time.realtimeSinceStartup - sampleStart;
+            float span = end - sampleStart;
             var s = new float[n];
             System.Array.Copy(frameTimes, s, n);
             System.Array.Sort(s);

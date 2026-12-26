@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Reflection.Emit;
 using HarmonyLib;
 using I2.Loc;
@@ -22,10 +23,12 @@ namespace Renderforge
         private const string ToggleName = "DlssFrameLimitToggle";
         private const string SliderName = "DlssFrameLimitSlider";
         private const string PixelName = "RenderforgePixelPerfectUi";
+        private static readonly FieldInfo OnChangedField = AccessTools.Field(typeof(UIModuleVideoOptionsPanel), "_onChanged");
         private static bool loggedError;
         private static Toggle limit, vsync, pixel;
         private static Slider fps;
         private static Transform fpsValue;
+        private static GameObject rowLimit, rowFps, rowPixel;
         private static Action onChanged;
         private static bool pendingLimit;
         private static bool pendingPixel;
@@ -43,13 +46,19 @@ namespace Renderforge
                 pendingLimit = cfg.LimitFrameRate;
                 pendingPixel = cfg.PixelPerfectUi;
                 pendingFps = Mathf.Clamp(cfg.FrameRateLimit, 30, 300);
-                onChanged = Traverse.Create(__instance).Field("_onChanged").GetValue<Action>();
+                onChanged = OnChangedField != null ? (Action)OnChangedField.GetValue(__instance) : null;
 
                 var row = vsync.transform.parent;          // OptionsVSync_TextAndToggle
                 var content = row.parent;                  // VerticalLayoutGroup: clones just insert
                 var rowA = content.Find(ToggleName) ?? Clone(row, ToggleName, row.GetSiblingIndex() + 1);
                 var rowB = content.Find(SliderName) ?? Clone(row, SliderName, row.GetSiblingIndex() + 2);
                 var rowC = content.Find(PixelName) ?? Clone(row, PixelName, row.GetSiblingIndex() + 3);
+                rowLimit = rowA.gameObject;
+                rowFps = rowB.gameObject;
+                rowPixel = rowC.gameObject;
+                rowLimit.SetActive(true);
+                rowFps.SetActive(true);
+                rowPixel.SetActive(true);
                 pixel = rowC.GetComponentInChildren<Toggle>(true);
                 GraphicsPanel.SetRaw(rowC.Find("UITextGeneric_Medium (1)").GetComponent<Localize>(), null,
                     DlssConfig.Loc("Pixel-perfect UI", "Пиксельная точность интерфейса").ToUpperInvariant());
@@ -127,11 +136,30 @@ namespace Renderforge
             return unique;
         }
 
+        /// <summary>Unsubscribe listeners, hide added rows, and drop cached UI references on mod disable.</summary>
+        internal static void Reset()
+        {
+            if (vsync != null) vsync.onValueChanged.RemoveListener(OnVSync);
+            if (limit != null) limit.onValueChanged.RemoveAllListeners();
+            if (fps != null) fps.onValueChanged.RemoveAllListeners();
+            if (pixel != null) pixel.onValueChanged.RemoveAllListeners();
+            if (rowLimit != null) rowLimit.SetActive(false);
+            if (rowFps != null) rowFps.SetActive(false);
+            if (rowPixel != null) rowPixel.SetActive(false);
+            rowLimit = rowFps = rowPixel = null;
+            limit = vsync = pixel = null;
+            fps = null;
+            fpsValue = null;
+            onChanged = null;
+            loggedError = false;
+        }
+
         [HarmonyPostfix, HarmonyPatch("HasChanges")]
         static void HasChanges(ref bool __result)
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
-            if (cfg != null && limit != null) __result |= pendingLimit != cfg.LimitFrameRate || pendingFps != cfg.FrameRateLimit
+            if (cfg != null && limit != null) __result |= pendingLimit != cfg.LimitFrameRate
+                || pendingFps != Mathf.Clamp(cfg.FrameRateLimit, 30, 300)
                 || (pixel != null && pendingPixel != cfg.PixelPerfectUi);
         }
 
@@ -140,7 +168,7 @@ namespace Renderforge
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg == null || limit == null) return;
-            if (pendingLimit == cfg.LimitFrameRate && pendingFps == cfg.FrameRateLimit
+            if (pendingLimit == cfg.LimitFrameRate && pendingFps == Mathf.Clamp(cfg.FrameRateLimit, 30, 300)
                 && (pixel == null || pendingPixel == cfg.PixelPerfectUi)) return;
             cfg.LimitFrameRate = pendingLimit;
             cfg.FrameRateLimit = pendingFps;
@@ -163,14 +191,14 @@ namespace Renderforge
         {
             pendingLimit = on;
             SetSliderEnabled(on);
-            if (on && vsync.isOn) vsync.isOn = false;
+            if (on && vsync != null && vsync.isOn) vsync.isOn = false;
             onChanged?.Invoke();
         }
 
         // VSync on -> limit off (its listener greys the slider and reports the change).
         private static void OnVSync(bool on)
         {
-            if (on && limit.isOn) limit.isOn = false;
+            if (on && limit != null && limit.isOn) limit.isOn = false;
         }
 
         private static void OnFps(float v)
@@ -184,14 +212,17 @@ namespace Renderforge
         // graphic); a CanvasGroup on the row's slider+readout is the grey.
         private static void SetSliderEnabled(bool on)
         {
-            fps.interactable = on;
-            foreach (var go in new[] { fps.gameObject, fpsValue.gameObject })
+            if (fps != null)
             {
-                var cg = go.GetComponent<CanvasGroup>() ?? go.AddComponent<CanvasGroup>();
-                cg.alpha = on ? 1f : 0.35f;
+                fps.interactable = on;
+                GraphicsPanel.Grey(fps.gameObject, !on);
             }
+            if (fpsValue != null) GraphicsPanel.Grey(fpsValue.gameObject, !on);
         }
 
-        private static void ShowFps() => GraphicsPanel.SetRaw(fpsValue.GetComponent<Localize>(), null, pendingFps.ToString());
+        private static void ShowFps()
+        {
+            if (fpsValue != null) GraphicsPanel.SetRaw(fpsValue.GetComponent<Localize>(), null, pendingFps.ToString());
+        }
     }
 }

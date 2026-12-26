@@ -102,9 +102,11 @@ namespace Renderforge
             if (MipBias.UiPin != on) { MipBias.UiPin = on; MipBias.Resweep(); }
             if (active == on) return;
             active = on;
+            if (!on) { overlayRoot.Clear(); overlayFrame = -1; }
             int rebuilt = 0;
-            foreach (var g in Resources.FindObjectsOfTypeAll<Graphic>())
-                if (g.gameObject.scene.IsValid()) { g.SetVerticesDirty(); rebuilt++; }
+            // Active scene graphics only: inactive ones mark themselves dirty in Graphic.OnEnable, so scanning prefabs via FindObjectsOfTypeAll is wasted.
+            foreach (var g in UnityEngine.Object.FindObjectsOfType<Graphic>())
+            { g.SetVerticesDirty(); rebuilt++; }
             RenderforgeMod.Instance?.Logger.LogInfo("Pixel-perfect UI " + (on ? "on" : "off") + ": " + rebuilt + " graphics rebuilt");
         }
     }

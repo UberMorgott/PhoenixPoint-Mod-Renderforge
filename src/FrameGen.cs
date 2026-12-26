@@ -19,7 +19,11 @@ namespace Renderforge
         private static float retryAt;
         private static int lastRc = -1;
         private static int failed;             // bitmask of FG_PROVIDER_* ids that failed terminally this session
+        private static readonly int[] unsupportedByMult = new int[5];   // indexed by multiplier (2..4): providers that refused it
         private static string lastReason = "";
+        private static readonly int[] OrderNvidia = { Native.FG_PROVIDER_DLSS, Native.FG_PROVIDER_FSR, Native.FG_PROVIDER_XESS };
+        private static readonly int[] OrderIntel = { Native.FG_PROVIDER_XESS, Native.FG_PROVIDER_FSR };
+        private static readonly int[] OrderOther = { Native.FG_PROVIDER_FSR, Native.FG_PROVIDER_XESS };
 
         private static bool Usable => Availability.IsD3D12 && Native.Handle != IntPtr.Zero;
 
@@ -192,7 +196,21 @@ namespace Renderforge
         private static int forced = -1;
 
         /// <summary>PPCLI/test override: -1 = auto, else an FG_PROVIDER_* id. Tears the live chain down so Apply rebuilds it.</summary>
-        internal static void Force(int provider) { forced = provider; failed = 0; pacingFailed = false; Stop(); }
+        internal static void Force(int provider) { forced = provider; failed = 0; Array.Clear(unsupportedByMult, 0, unsupportedByMult.Length); pacingFailed = false; Stop(); }
+
+        /// <summary>Clear session failure latches on mod disable so a re-enable starts clean.</summary>
+        internal static void Reset()
+        {
+            Stop();
+            failed = 0;
+            Array.Clear(unsupportedByMult, 0, unsupportedByMult.Length);
+            pacingFailed = false;
+            starvedOut = false;
+            forced = -1;
+            lastReason = "";
+            lastRc = -1;
+            wantProvider = 0;
+        }
 
         internal static int Multiplier(FrameGenMode m) => m == FrameGenMode.X4 ? 4 : m == FrameGenMode.X3 ? 3 : m == FrameGenMode.X2 ? 2 : 0;
 
@@ -211,14 +229,21 @@ namespace Renderforge
         /// Intel -> XeSS-FG, then FSR-FG; everything else -> FSR-FG, then XeSS-FG. Providers that failed terminally
         /// this session (FG_ERR_NO_PROVIDER / FG_ERR_PROVIDER_FAILED) and providers whose DLLs are absent are
         /// skipped; -1 = nothing left to try.</summary>
-        internal static int AutoProvider()
+        internal static int AutoProvider() => AutoProvider(0);
+
+        private static int AutoProvider(int mult)
         {
-            if (forced >= 0) return (failed & (1 << forced)) == 0 ? forced : -1;
-            int[] order = Availability.IsNvidia ? new[] { Native.FG_PROVIDER_DLSS, Native.FG_PROVIDER_FSR, Native.FG_PROVIDER_XESS }
-                        : Availability.IsIntel ? new[] { Native.FG_PROVIDER_XESS, Native.FG_PROVIDER_FSR }
-                        : new[] { Native.FG_PROVIDER_FSR, Native.FG_PROVIDER_XESS };
-            foreach (int p in order)
-                if ((failed & (1 << p)) == 0 && Has(p)) return p;
+            int multMask = mult > 0 && mult < unsupportedByMult.Length ? unsupportedByMult[mult] : 0;
+            int skip = failed | multMask;
+            if (forced >= 0) return (skip & (1 << forced)) == 0 ? forced : -1;
+            int[] order = Availability.IsNvidia ? OrderNvidia
+                        : Availability.IsIntel ? OrderIntel
+                        : OrderOther;
+            for (int i = 0; i < order.Length; i++)
+            {
+                int p = order[i];
+                if ((skip & (1 << p)) == 0 && Has(p)) return p;
+            }
             return -1;
         }
 
@@ -231,7 +256,7 @@ namespace Renderforge
                 Stop();
                 return;
             }
-            wantProvider = AutoProvider();
+            wantProvider = AutoProvider(mult);
             wantMultiplier = mult;
             if (live && builtMultiplier != mult) Release();   // the multiplier is baked into the chain
             if (live) { Native.Fg_SetEnabled(1); return; }
@@ -243,11 +268,22 @@ namespace Renderforge
         internal static void Pump()
         {
             if (!Usable) return;
+            if (!live && !retiring && !hooked && !pacingFailed && !starvedOut) return;
             if (Native.Fg_Pump() == 0) retiring = true;
             else if (retiring) retiring = Native.Fg_Shutdown() == 0;
             SyncAlive();
-            if (pacingFailed) { if (live || hooked) { Release(); Pacing(false); RenderforgeMod.ApplyFrameRate(); } return; }
-            if (starvedOut) { starvedOut = false; if (live) { Release(); wantProvider = AutoProvider(); } return; }
+            if (pacingFailed)
+            {
+                if (live || hooked || wantMultiplier != 0)
+                {
+                    wantMultiplier = 0;
+                    Release();
+                    Pacing(false);
+                    RenderforgeMod.ApplyFrameRate();
+                }
+                return;
+            }
+            if (starvedOut) { starvedOut = false; if (live) { Release(); wantProvider = AutoProvider(wantMultiplier); } return; }
             // Somebody replaced the PlayerLoop (SetPlayerLoop from another mod) and our systems went with it. FrameStart is
             // the first system of Initialization, BEFORE PlayerUpdateTime advances Time.frameCount, so in frame N it
             // records N - 1 and a healthy frame reads a difference of exactly 1 here; 2 = this very frame was not opened.
@@ -281,8 +317,7 @@ namespace Renderforge
         /// terminal code moves Auto on to the next provider.</summary>
         internal static void Retry()
         {
-            Pump();
-            if (live || retiring || DlssDriver.Instance?.Retiring == true || wantMultiplier == 0 || wantProvider < 0) return;
+            if (live || retiring || pacingFailed || DlssDriver.Instance?.Retiring == true || wantMultiplier == 0 || wantProvider < 0) return;
             if (Time.unscaledTime < retryAt) return;
             retryAt = Time.unscaledTime + 0.25f;
             int rc = Native.Fg_Init(wantProvider, (uint)wantMultiplier, RenderforgeMod.ModDir);
@@ -295,9 +330,24 @@ namespace Renderforge
             {
                 failed |= 1 << wantProvider;
                 lastReason = ProviderName(wantProvider) + ": " + Native.Fg_Reason();
-                int next = AutoProvider();
+                int next = AutoProvider(wantMultiplier);
                 RenderforgeMod.Instance?.Logger.LogInfo("FG " + ProviderName(wantProvider) + " unavailable (" + lastReason + ") -> "
                     + (next >= 0 ? "trying " + ProviderName(next) : "no provider left"));
+                wantProvider = next;
+                lastRc = -1;
+                return;
+            }
+            if (rc == Native.FG_ERR_UNSUPPORTED_MULTIPLIER)
+            {
+                uint caps = Caps;
+                uint multBit = wantMultiplier >= 2 ? (1u << (wantMultiplier - 2)) : 0u;
+                // Only cache the refusal when native actually measured caps and confirmed this multiplier is absent.
+                if (caps == 0u || (caps & multBit) != 0u) return;
+                if (wantMultiplier > 0 && wantMultiplier < unsupportedByMult.Length)
+                    unsupportedByMult[wantMultiplier] |= 1 << wantProvider;
+                int next = AutoProvider(wantMultiplier);
+                RenderforgeMod.Instance?.Logger.LogInfo("FG " + ProviderName(wantProvider) + " does not support " + wantMultiplier + "x -> "
+                    + (next >= 0 ? "trying " + ProviderName(next) : "no provider supports " + wantMultiplier + "x"));
                 wantProvider = next;
                 lastRc = -1;
                 return;

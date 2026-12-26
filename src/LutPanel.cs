@@ -12,19 +12,12 @@ namespace Renderforge
     {
         private const string PickerName = "RenderforgeLut";
         private const string SliderName = "RenderforgeLutStrength";
+        private static readonly string[] RowNames = { PickerName, SliderName };
+        private static readonly LutPreset[] Presets = (LutPreset[])Enum.GetValues(typeof(LutPreset));
         private static ArrowPickerController picker;
         private static Slider strength;
         private static Transform value;
         private static bool loggedError;
-
-        private static string[] Labels
-        {
-            get
-            {
-                var presets = (LutPreset[])Enum.GetValues(typeof(LutPreset));
-                return Array.ConvertAll(presets, Label);
-            }
-        }
 
         private static string Label(LutPreset preset)
         {
@@ -56,12 +49,12 @@ namespace Renderforge
                 var go = UnityEngine.Object.Instantiate(src.gameObject, content);
                 go.name = PickerName;
                 picker = go.GetComponent<ArrowPickerController>();
-                GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("LUT filter", "LUT-фильтр").ToUpperInvariant());
             }
+            GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("LUT filter", "LUT-фильтр").ToUpperInvariant());
             picker.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
             picker.gameObject.SetActive(true);
-            int index = Mathf.Clamp((int)cfg.Lut, 0, Labels.Length - 1);
-            picker.Init(Labels.Length, index, OnPreset);
+            int index = Mathf.Clamp((int)cfg.Lut, 0, Presets.Length - 1);
+            picker.Init(Presets.Length, index, OnPreset);
 
             var srcSlider = panel.ShadowDistanceSlider;
             if (srcSlider == null) { Sync(); return picker.transform; }
@@ -97,11 +90,11 @@ namespace Renderforge
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg == null) return;
-            int index = Mathf.Clamp((int)cfg.Lut, 0, Labels.Length - 1);
+            int index = Mathf.Clamp((int)cfg.Lut, 0, Presets.Length - 1);
             if (picker != null)
             {
-                Pickers.ReInit(picker, Labels.Length, index, OnPreset);
-                GraphicsPanel.SetRaw(picker.CurrentItem, picker.CurrentItemText, Labels[index]);
+                Pickers.ReInit(picker, Presets.Length, index, OnPreset);
+                GraphicsPanel.SetRaw(picker.CurrentItem, picker.CurrentItemText, Label(Presets[index]));
                 GraphicsPanel.Grey(picker.CurrentItem.gameObject, false);
                 GraphicsPanel.Tip(picker.CentralButton.gameObject,
                     (index == 1
@@ -115,29 +108,31 @@ namespace Renderforge
             bool on = index != 0;
             if (strength != null)
             {
-                strength.SetValueWithoutNotify(Mathf.Clamp(cfg.LutStrength, 0, 100));   // a reset/console write must not leave it stale
-                ShowStrength(Mathf.Clamp(cfg.LutStrength, 0, 100));
+                int str = Mathf.Clamp(cfg.LutStrength, 0, 100);
+                strength.SetValueWithoutNotify(str);   // a reset/console write must not leave it stale
+                ShowStrength(str);
                 strength.interactable = on;
-                foreach (var go in new[] { strength.gameObject, value != null ? value.gameObject : null })
-                {
-                    if (go == null) continue;
-                    var cg = go.GetComponent<CanvasGroup>() ?? go.AddComponent<CanvasGroup>();
-                    cg.alpha = on ? 1f : 0.35f;
-                }
+                GraphicsPanel.Grey(strength.gameObject, !on);
+                if (value != null) GraphicsPanel.Grey(value.gameObject, !on);
             }
         }
 
         internal static void Hide(Transform content)
         {
             if (content == null) return;
-            foreach (string name in new[] { PickerName, SliderName })
+            foreach (string name in RowNames)
             {
                 var row = content.Find(name);
                 if (row != null) row.gameObject.SetActive(false);
             }
         }
 
-        internal static void Clear() { picker = null; strength = null; value = null; }
+        internal static void Clear()
+        {
+            GraphicsPanel.Detach(picker);
+            GraphicsPanel.Detach(strength);
+            picker = null; strength = null; value = null; loggedError = false;
+        }
 
         private static void OnPreset(int index)
         {
@@ -145,7 +140,7 @@ namespace Renderforge
             {
                 var cfg = RenderforgeMod.Instance?.Cfg;
                 if (cfg == null) return;
-                cfg.Lut = (LutPreset)Mathf.Clamp(index, 0, Labels.Length - 1);
+                cfg.Lut = Presets[Mathf.Clamp(index, 0, Presets.Length - 1)];
                 RenderforgeMod.SaveConfig();
                 RenderforgeMod.ApplyLutSettings();
                 Sync();

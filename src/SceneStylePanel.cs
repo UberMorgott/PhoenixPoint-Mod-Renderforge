@@ -39,8 +39,8 @@ namespace Renderforge
                 var go = UnityEngine.Object.Instantiate(src.gameObject, content);
                 go.name = PickerName;
                 picker = go.GetComponent<ArrowPickerController>();
-                GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("Scene style", "Стиль сцены").ToUpperInvariant());
             }
+            GraphicsPanel.SetRaw(picker.Title, null, DlssConfig.Loc("Scene style", "Стиль сцены").ToUpperInvariant());
             picker.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
             picker.gameObject.SetActive(true);
             picker.Init(Labels.Length, Mathf.Clamp((int)cfg.SceneStyle, 0, 2), OnStyle);
@@ -120,7 +120,13 @@ namespace Renderforge
             }
         }
 
-        internal static void Clear() { picker = null; strength = pixelSize = null; strengthValue = pixelValue = null; }
+        internal static void Clear()
+        {
+            GraphicsPanel.Detach(picker);
+            GraphicsPanel.Detach(strength);
+            GraphicsPanel.Detach(pixelSize);
+            picker = null; strength = pixelSize = null; strengthValue = pixelValue = null; loggedError = false;
+        }
 
         private static void OnStyle(int index) => Change(cfg => cfg.SceneStyle = (SceneStyle)Mathf.Clamp(index, 0, 2));
         private static void OnStrength(float raw) => Change(cfg => cfg.SceneStyleStrength = Mathf.Clamp((int)raw, 0, 100));

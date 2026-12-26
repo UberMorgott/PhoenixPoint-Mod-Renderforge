@@ -177,7 +177,17 @@ namespace Renderforge
             if (resetRow != null) resetRow.gameObject.SetActive(false);
         }
 
-        internal static void Clear() { foreach (var knob in Knobs) { knob.Slider = null; knob.Value = null; } reset = null; }
+        internal static void Clear()
+        {
+            foreach (var knob in Knobs) { GraphicsPanel.Detach(knob.Slider); knob.Slider = null; knob.Value = null; }
+            if (reset != null)
+            {
+                if (reset.CentralButton != null) reset.CentralButton.PointerClicked = null;
+                reset.gameObject.SetActive(false);
+            }
+            reset = null;
+            loggedError = false;
+        }
 
         /// <summary>Every Renderforge Graphics-panel slider/picker back to its DlssConfig default: Sharpness, LUT filter +
         /// strength, the eight knobs here, scene style + strength + pixel size, and the QualityPanel rows. Hardware and

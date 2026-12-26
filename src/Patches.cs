@@ -21,10 +21,10 @@ namespace Renderforge
     [HarmonyPatch(typeof(LightingManager), "ApplyPostProcessOptions")]
     internal static class LightingManager_ApplyPostProcessOptions_Patch
     {
-        static void Postfix()
+        static void Postfix(OptionsManager.GraphicsQualityPreset qualityPreset)
         {
             DlssDriver.Instance?.AfterApplyPostProcessOptions();
-            D3D12Fix.Apply();          // AO + lut3DBaker repair; no-op unless the process runs D3D12
+            D3D12Fix.Apply(vanillaAoOff: !qualityPreset.AmbientOcclusion);   // AO + lut3DBaker repair; drops AO restore cache if user turned vanilla AO off
         }
     }
 
@@ -57,10 +57,7 @@ namespace Renderforge
             try
             {
                 if (MipBias.UiPin && __0 != null && __0.mipmapCount > 1 && !MipBias.Skip(__0.name))
-                {
-                    __0.mipMapBias = Mathf.Min(__0.mipMapBias, MipBias.CurrentUiBias);
-                    MipBias.MarkUi(__0);   // the sweep cache must not rewrite it with the scene bias later
-                }
+                    MipBias.PinUi(__0);   // capture original bias before first write and pin as UI
             }
             catch (Exception) { }
         }

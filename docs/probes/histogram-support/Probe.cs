@@ -80,6 +80,7 @@ namespace HarmonyLib
 {
     [AttributeUsage(AttributeTargets.Class)] public sealed class HarmonyPatch : Attribute { public HarmonyPatch(Type type, string method) { } }
     public sealed class Traverse { public static Traverse Create(object value) => new Traverse(); public Traverse Field(string name) => this; public T GetValue<T>() => default; }
+    public static class AccessTools { public static FieldInfo Field(Type type, string name) => type?.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public); }
 }
 namespace UnityEngine
 {
@@ -121,5 +122,6 @@ namespace UnityEngine.Rendering.PostProcessing
 namespace Renderforge
 {
     public class RenderforgeMod { public static RenderforgeMod Instance; public static string ModDir; public Logger Logger = new Logger(); }
+    internal static class Availability { internal static bool IsD3D12 => SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12; }
     public class Logger { public void LogError(string message) { } public void LogWarning(string message) { } public void LogInfo(string message) { } }
 }

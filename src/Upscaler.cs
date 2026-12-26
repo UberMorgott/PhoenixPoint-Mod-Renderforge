@@ -45,7 +45,7 @@ namespace Renderforge
             if (Running != UpscalerKind.Off) return Running;
             if (Availability.IsD3D11) return Availability.IsNvidia ? UpscalerKind.DLSS : UpscalerKind.Off;
             if (!Availability.IsD3D12) return UpscalerKind.Off;
-            if (Availability.IsNvidia) return UpscalerKind.DLSS;
+            if (Availability.IsNvidia && NgxDllPresent) return UpscalerKind.DLSS;
             if (Availability.IsIntel && XessDllPresent) return UpscalerKind.XeSS;
             return FsrDllsPresent ? UpscalerKind.FSR : XessDllPresent ? UpscalerKind.XeSS : UpscalerKind.Off;
         }
@@ -62,11 +62,31 @@ namespace Renderforge
             return UpscalerKind.Off;
         }
 
+        internal static void ResetTried() { tried = 0; }
+
+        /// <summary>Clear all session state on mod disable so a later re-enable starts clean.</summary>
+        internal static void Reset()
+        {
+            Running = UpscalerKind.Off;
+            Failed = UpscalerKind.Off;
+            FailedCode = 0;
+            PostCarrier = UpscalerKind.Off;
+            tried = 0;
+            InvalidateRunningName();
+            fsrDlls = xessDll = ngxDll = fsrFgDll = xessFgDlls = slDlls = 0;
+        }
+
         private static int tried;      // bitmask of UpscalerKind values that already failed Dlss_Init
 
         internal static int ProviderOf(UpscalerKind k)
         {
-            return k == UpscalerKind.FSR ? Native.PROVIDER_FSR : k == UpscalerKind.XeSS ? Native.PROVIDER_XESS : Native.PROVIDER_DLSS;
+            switch (k)
+            {
+                case UpscalerKind.DLSS: return Native.PROVIDER_DLSS;
+                case UpscalerKind.FSR: return Native.PROVIDER_FSR;
+                case UpscalerKind.XeSS: return Native.PROVIDER_XESS;
+                default: return -1;
+            }
         }
 
         internal static Feature FeatureOf(UpscalerKind k)
@@ -97,25 +117,43 @@ namespace Renderforge
             }
         }
 
+        private static UpscalerKind cachedNameKind = (UpscalerKind)(-1);
+        private static string cachedNameNgx;
+        private static string cachedRunningName;
+
+        internal static void InvalidateRunningName() { cachedNameKind = (UpscalerKind)(-1); cachedRunningName = null; }
+
         /// <summary>Overlay/log name of the RUNNING provider, with its real version: "FSR 4.1.1", "FSR 3.1.5",
-        /// "DLSS SR (nvngx 310.7.129.0)". Falls back to the bare name when the version is unknown.</summary>
+        /// "DLSS SR (nvngx 310.7.129.0)". Cached per active provider so Overlay ticks allocate nothing.</summary>
         internal static string RunningName(string nvngxVersion)
         {
+            if (cachedNameKind == Running && cachedRunningName != null
+                && (Running != UpscalerKind.DLSS || cachedNameNgx == nvngxVersion))
+                return cachedRunningName;
+            cachedNameKind = Running;
+            cachedNameNgx = nvngxVersion;
             switch (Running)
             {
                 case UpscalerKind.FSR:
                     {
                         string v = Native.ProviderVersion();
-                        return v.Length > 0 ? "FSR " + v : "FSR";
+                        cachedRunningName = v.Length > 0 ? "FSR " + v : "FSR";
+                        break;
                     }
                 case UpscalerKind.XeSS:
                     {
                         string v = Native.ProviderVersion();      // "2.0.2 DP4a" / "2.0.2 XMX" = version + execution path
-                        return v.Length > 0 ? "XeSS " + v : "XeSS";
+                        cachedRunningName = v.Length > 0 ? "XeSS " + v : "XeSS";
+                        break;
                     }
-                case UpscalerKind.DLSS: return "DLSS SR (nvngx " + nvngxVersion + ")";
-                default: return "off";
+                case UpscalerKind.DLSS:
+                    cachedRunningName = "DLSS SR (nvngx " + nvngxVersion + ")";
+                    break;
+                default:
+                    cachedRunningName = "off";
+                    break;
             }
+            return cachedRunningName;
         }
 
         /// <summary>Both AMD DLLs present next to the mod? Cheap, cached — it is asked on every options repaint.</summary>
@@ -181,6 +219,11 @@ namespace Renderforge
             }
         }
 
+        private static readonly string[] SlDllNames =
+        {
+            "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"
+        };
+
         /// <summary>The Streamline set FgStreamline.cpp loads (DLSS-G): interposer, common, dlss_g, reflex, pcl + nvngx_dlssg.dll.</summary>
         internal static bool SlDllsPresent
         {
@@ -190,8 +233,8 @@ namespace Renderforge
                 {
                     string dir = RenderforgeMod.ModDir ?? ".";
                     bool ok = true;
-                    foreach (string n in new[] { "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll" })
-                        ok &= File.Exists(Path.Combine(dir, n));
+                    for (int i = 0; i < SlDllNames.Length; i++)
+                        ok &= File.Exists(Path.Combine(dir, SlDllNames[i]));
                     slDlls = ok ? 1 : -1;
                 }
                 return slDlls == 1;

@@ -27,12 +27,20 @@ namespace Renderforge
         private static Texture2D probeTex;
         private bool patched;
 
+        private static void NormalizeConfig(DlssConfig cfg)
+        {
+            if (cfg == null) return;
+            cfg.Normalize();
+            if (cfg.Upscaler == UpscalerKind.Off) cfg.Mode = RenderforgeMode.Off;
+        }
+
         public override void OnModEnabled()
         {
             Instance = this;
             ModDir = base.Instance?.Entry?.Directory ?? ".";
             Available = false;
             PostOnly = false;
+            NormalizeConfig(Cfg);
             Diagnostics.Reset();
             RendererSwitch.SelfTest();   // [Conditional("DEBUG")]: compiled out of Release
             DlssConfig.LoadStrings(s => Logger.LogInfo("Renderforge " + s));
@@ -52,9 +60,19 @@ namespace Renderforge
                     else
                     {
                         Logger.LogInfo(BuildInfo());
-                        probeTex = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+                        if (probeTex == null) probeTex = new Texture2D(1, 1, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
                         Native.SetBiasMaskMode(0);   // after Load: the shim keeps its own copy; a re-enable must land on production values
-                        InitNative(Cfg.Upscaler);
+                        if (DlssDriver.Instance != null && DlssDriver.Instance.HasPendingShutdown)
+                        {
+                            // Previous disable's async Dlss_Shutdown is still retiring on the render thread: route
+                            // re-init through SwitchProvider so it waits for clean retirement instead of racing S.dev.
+                            Available = true;
+                            InitCode = Native.DLSS_OK;
+                            DlssDriver.Create().Resume();
+                            DlssDriver.Instance.SwitchProvider(Cfg.Upscaler);
+                            Logger.LogInfo("re-enable during async shutdown: queued native re-init for " + Cfg.Upscaler);
+                        }
+                        else InitNative(Cfg.Upscaler);
                     }
                 }
                 catch (Exception ex)
@@ -72,7 +90,7 @@ namespace Renderforge
             else
             {
                 InitCode = Native.DLSS_ERR_NOT_AVAILABLE;
-                Logger.LogInfo("Renderforge: " + SystemInfo.graphicsDeviceType + " - native DLSS init skipped ("
+                Logger.LogInfo("Renderforge: " + Availability.Api + " - native DLSS init skipped ("
                                + Availability.Reason(Feature.Dlss) + ")");
             }
             try
@@ -86,7 +104,15 @@ namespace Renderforge
                 AttachAndApply();
                 QualityKnobs.ApplyAll();   // re-enable without a settings change: Disable() cleared the snapshot, ApplyScalars re-takes it
             }
-            catch (Exception ex) { Logger.LogError("Renderforge enable THREW " + ex); }
+            catch (Exception ex)
+            {
+                if (!patched)
+                {
+                    try { var h = (Harmony)HarmonyInstance; h?.UnpatchAll(h.Id); }
+                    catch (Exception) { }
+                }
+                Logger.LogError("Renderforge enable THREW " + ex);
+            }
         }
 
         /// <summary>Dlss_Shutdown before a re-Init. 0 = the shim retained its backend (a frame-generation chain or a
@@ -105,70 +131,106 @@ namespace Renderforge
         private static bool InitNative(UpscalerKind want)
         {
             var m = Instance;
+            Upscalers.ResetTried();
+            // Explicit Upscaler = Off: stand NGX up only as the D3D device carrier for the analytic post pass
+            // (sharpen/LUT/grade/style/colour vision); Running stays Off so DLSS never activates.
+            if (want == UpscalerKind.Off)
+            {
+                Native.SetProvider(Native.PROVIDER_DLSS);
+                InitCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
+                PostOnly = InitCode == Native.DLSS_OK_POST_ONLY;
+                Available = InitCode == Native.DLSS_OK || PostOnly;
+                Upscalers.Running = UpscalerKind.Off;
+                Upscalers.PostCarrier = Available ? UpscalerKind.DLSS : UpscalerKind.Off;
+                if (PostOnly) { Upscalers.Failed = UpscalerKind.DLSS; Upscalers.FailedCode = Native.PostOnlyReason(); }
+                else if (Available) { Upscalers.Failed = UpscalerKind.Off; Upscalers.FailedCode = 0; }
+                else { Upscalers.Failed = UpscalerKind.DLSS; Upscalers.FailedCode = InitCode; }
+                Upscalers.InvalidateRunningName();
+                return Available;
+            }
+
             UpscalerKind first = Upscalers.Running = Upscalers.Resolve(want);
-            Native.SetProvider(Upscalers.ProviderOf(Upscalers.Running));
-            InitCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
             UpscalerKind postCarrier = UpscalerKind.Off;      // first provider whose device survived its failure
-            while (InitCode != Native.DLSS_OK && want == UpscalerKind.Auto)
+            UpscalerKind failedPin = UpscalerKind.Off;
+            int failedPinCode = 0;
+
+            if (first == UpscalerKind.Off)
             {
-                if (InitCode == Native.DLSS_OK_POST_ONLY && postCarrier == UpscalerKind.Off) postCarrier = Upscalers.Running;
-                UpscalerKind next = Upscalers.NextFallback(Upscalers.Running);
-                if (next == UpscalerKind.Off) break;
-                m.Logger.LogInfo(Upscalers.Running + " init failed (code " + InitCode + "): Auto falls back to " + next);
-                ShutdownNative();
-                Upscalers.Running = next;
-                Native.SetProvider(Upscalers.ProviderOf(next));
+                // Resolve(Auto) (or a D3D11 FSR/XeSS pin) found no hardware/DLL upscaler: probe NGX once as post carrier.
+                Native.SetProvider(Native.PROVIDER_DLSS);
                 InitCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
+                if (InitCode == Native.DLSS_OK) Upscalers.Running = UpscalerKind.DLSS;
+                else if (InitCode == Native.DLSS_OK_POST_ONLY) postCarrier = UpscalerKind.DLSS;
             }
-            // An Auto chain that started on FSR/XeSS can exhaust itself without ever meeting an NGX backend, and
-            // those two release the device on every failure path (Fsr12.cpp:147,156; Xess12.cpp:202,212) - so no
-            // carrier was recorded and the post pass would die with them. NGX is the only backend that keeps its
-            // device, and NextFallback never returns DLSS (Upscaler.cs:52-59), so probe it once, here. Skipped when
-            // Auto already started on DLSS: it was tried, and a retry answers the same code.
-            if (InitCode != Native.DLSS_OK && InitCode != Native.DLSS_OK_POST_ONLY
-                && postCarrier == UpscalerKind.Off && want == UpscalerKind.Auto && first != UpscalerKind.DLSS)
+            else
             {
-                UpscalerKind lastFailed = Upscalers.Running; int lastCode = InitCode;   // the real FSR/XeSS failure, for the picker
-                ShutdownNative();
-                Upscalers.Running = UpscalerKind.DLSS;
-                Native.SetProvider(Upscalers.ProviderOf(UpscalerKind.DLSS));
+                Native.SetProvider(Upscalers.ProviderOf(first));
                 InitCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
-                if (InitCode == Native.DLSS_OK_POST_ONLY)
+                while (InitCode != Native.DLSS_OK && want == UpscalerKind.Auto)
                 {
-                    postCarrier = UpscalerKind.DLSS;
-                    m.Logger.LogInfo("no upscaler available: NGX probed as the post carrier (reason " + Native.PostOnlyReason() + ")");
+                    if (InitCode == Native.DLSS_OK_POST_ONLY && postCarrier == UpscalerKind.Off) postCarrier = Upscalers.Running;
+                    UpscalerKind next = Upscalers.NextFallback(Upscalers.Running);
+                    if (next == UpscalerKind.Off) break;
+                    m.Logger.LogInfo(Upscalers.Running + " init failed (code " + InitCode + "): Auto falls back to " + next);
+                    ShutdownNative();
+                    Upscalers.Running = next;
+                    Native.SetProvider(Upscalers.ProviderOf(next));
+                    InitCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
                 }
-                else if (InitCode != Native.DLSS_OK)   // DLSS_OK is reachable (Resolve(Auto) keeps a stale Running): keep the win
+                // Auto chain that started on FSR/XeSS, OR a pinned non-DLSS provider whose DLL/init failed:
+                // probe NGX once as post-only carrier so sharpen/LUT/grade/style/colour vision and hotkeys stay alive,
+                // while keeping the failed provider's code for the UI.
+                if (InitCode != Native.DLSS_OK && InitCode != Native.DLSS_OK_POST_ONLY
+                    && postCarrier == UpscalerKind.Off && first != UpscalerKind.DLSS)
                 {
-                    // NGX hard-failed too: keep the provider that actually failed and its code, or the row the
-                    // player can see (Availability.Reason(Feature.Fsr/Xess)) would be greyed with no reason.
-                    m.Logger.LogInfo("no upscaler available: NGX probe failed too (code " + InitCode + "); " + lastFailed + " keeps code " + lastCode);
-                    Upscalers.Running = lastFailed; InitCode = lastCode;
+                    UpscalerKind lastFailed = Upscalers.Running; int lastCode = InitCode;
+                    ShutdownNative();
+                    Native.SetProvider(Native.PROVIDER_DLSS);
+                    int carrierCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
+                    if (carrierCode == Native.DLSS_OK_POST_ONLY || (carrierCode == Native.DLSS_OK && want != UpscalerKind.Auto))
+                    {
+                        postCarrier = UpscalerKind.DLSS;
+                        failedPin = lastFailed; failedPinCode = lastCode;
+                        InitCode = Native.DLSS_OK_POST_ONLY;
+                        m.Logger.LogInfo(lastFailed + " unavailable (code " + lastCode + "): NGX stands in as post-only carrier");
+                    }
+                    else if (carrierCode == Native.DLSS_OK)
+                    {
+                        Upscalers.Running = UpscalerKind.DLSS;
+                        InitCode = Native.DLSS_OK;
+                    }
+                    else
+                    {
+                        m.Logger.LogInfo("no upscaler available: NGX probe failed too (code " + carrierCode + "); " + lastFailed + " keeps code " + lastCode);
+                        Upscalers.Running = lastFailed; InitCode = lastCode;
+                    }
+                }
+                // Every alternative upscaler is gone too: stand the post-only carrier back up so the LUT, the scene
+                // styles, the colour-vision correction and NIS sharpen still have a live device to run on.
+                if (InitCode != Native.DLSS_OK && InitCode != Native.DLSS_OK_POST_ONLY && postCarrier != UpscalerKind.Off)
+                {
+                    ShutdownNative();
+                    Upscalers.Running = postCarrier;
+                    Native.SetProvider(Upscalers.ProviderOf(postCarrier));
+                    InitCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
+                    m.Logger.LogInfo("no upscaler available: post pass only, on " + postCarrier + " (code " + InitCode + ")");
                 }
             }
-            // Every alternative upscaler is gone too: stand the post-only carrier back up so the LUT, the scene
-            // styles, the colour-vision correction and NIS sharpen still have a live device to run on.
-            if (InitCode != Native.DLSS_OK && InitCode != Native.DLSS_OK_POST_ONLY && postCarrier != UpscalerKind.Off)
-            {
-                ShutdownNative();
-                Upscalers.Running = postCarrier;
-                Native.SetProvider(Upscalers.ProviderOf(postCarrier));
-                InitCode = Native.Init(probeTex.GetNativeTexturePtr(), ModDir, ModDir);
-                m.Logger.LogInfo("no upscaler available: post pass only, on " + postCarrier + " (code " + InitCode + ")");
-            }
+
             PostOnly = InitCode == Native.DLSS_OK_POST_ONLY;
             Available = InitCode == Native.DLSS_OK || PostOnly;
-            // The carrier in its own field, latched here while Upscalers.Running still holds it. Never re-derived
-            // from Upscalers.Failed: that slot belongs to the picker and the next failed switch overwrites it.
-            // Resolve(Off) / Resolve(Auto) on a non-NVIDIA D3D11 box leave Running = Off while ProviderOf(Off) sent
-            // PROVIDER_DLSS (its default arm): the carrier is what the shim was actually stood up on, i.e. DLSS.
-            UpscalerKind carrier = Upscalers.Running == UpscalerKind.Off ? UpscalerKind.DLSS : Upscalers.Running;
+            UpscalerKind carrier = postCarrier != UpscalerKind.Off ? postCarrier
+                                 : Upscalers.Running == UpscalerKind.Off ? UpscalerKind.DLSS : Upscalers.Running;
             Upscalers.PostCarrier = PostOnly ? carrier : UpscalerKind.Off;
-            // In post-only the failed provider STAYS recorded with its real code, so the picker greys the row with
-            // the true reason (Availability.Reason reads Upscalers.Failed/FailedCode) instead of claiming success.
-            if (PostOnly) { Upscalers.Failed = carrier; Upscalers.FailedCode = Native.PostOnlyReason(); Upscalers.Running = UpscalerKind.Off; }
-            else if (Available) Upscalers.Failed = UpscalerKind.Off;
-            else { Upscalers.Failed = Upscalers.Running; Upscalers.FailedCode = InitCode; Upscalers.Running = UpscalerKind.Off; }
+            if (PostOnly)
+            {
+                Upscalers.Failed = failedPin != UpscalerKind.Off ? failedPin : carrier;
+                Upscalers.FailedCode = failedPin != UpscalerKind.Off ? failedPinCode : Native.PostOnlyReason();
+                Upscalers.Running = UpscalerKind.Off;
+            }
+            else if (Available) { Upscalers.Failed = UpscalerKind.Off; Upscalers.FailedCode = 0; }
+            else { Upscalers.Failed = Upscalers.Running == UpscalerKind.Off ? UpscalerKind.DLSS : Upscalers.Running; Upscalers.FailedCode = InitCode; Upscalers.Running = UpscalerKind.Off; }
+            Upscalers.InvalidateRunningName();
             return Available;
         }
 
@@ -210,26 +272,42 @@ namespace Renderforge
             saver = null;
             try
             {
-                FrameGen.Stop();
+                FrameGen.Reset();
                 // Keep one persistent owner pumping render-thread retirement after unpatch/disable.
                 if (DlssDriver.Instance != null) DlssDriver.Instance.RequestShutdown();
                 else if (Available) DlssDriver.Create().RequestShutdown();
                 Overlay.Destroy();
                 Pickers.Clear();
+                GraphicsPanel.Reset();
+                VideoPanel.Reset();
+                D3D12Fix.ClearCache();
                 QualityKnobs.Disable();   // vanilla aniso / LOD bias / shadow res / vignette back before the UsePreset patch goes
                 PixelPerfectUi.Apply(false);
-                if (patched) { ((Harmony)HarmonyInstance).UnpatchAll(((Harmony)HarmonyInstance).Id); patched = false; }
+                var harmony = (Harmony)HarmonyInstance;
+                if (harmony != null) harmony.UnpatchAll(harmony.Id);
+                patched = false;
             }
             catch (Exception ex) { Logger.LogError("Renderforge disable THREW " + ex); }
             Application.targetFrameRate = 60;   // the game's own value (OptionsManager.cs:505)
             Available = false;
             PostOnly = false;
-            Upscalers.PostCarrier = UpscalerKind.Off;
+            Upscalers.Reset();
             InitCode = -1;
             Instance = null;
         }
 
-        public override void OnLevelStart(Level level) { GeoMarkerOverlay.ResetFailure(); DlssDriver.Instance?.Resume(); AttachAndApply(); MipBias.Reapply(); D3D12Fix.Apply(); QualityKnobs.ApplyAll(); }   // Reapply covers a level that starts with the generation still live
+        public override void OnLevelStart(Level level)
+        {
+            GeoMarkerOverlay.ResetFailure();
+            Overlay.RefreshFont();
+            DlssDriver.Instance?.Resume();
+            AttachAndApply();
+            var d = DlssDriver.Instance;
+            if (d != null && !d.IsLive && d.WillRun) d.MarkLevelSweep();
+            else MipBias.Reapply();   // covers a level that starts already Live or without a driver generation
+            D3D12Fix.Apply();
+            QualityKnobs.ApplyAll();
+        }
 
         /// <summary>Release before the level's camera goes away (also a passthrough generation kept alive by sharpen/LUT/grade);
         /// the next OnLevelStart lifts the suspension (Resume) and re-attaches.</summary>
@@ -237,6 +315,7 @@ namespace Renderforge
 
         public override void OnConfigChanged()
         {
+            NormalizeConfig(Cfg);
             Logger.LogInfo("DLSS mode = " + Cfg.Mode + " view = " + Diagnostics.View + " upscaler = " + Cfg.Upscaler);
             PixelPerfectUi.Apply(Cfg.PixelPerfectUi);
             ApplyFrameRate();
@@ -250,9 +329,17 @@ namespace Renderforge
         private string ApplyUpscaler()
         {
             UpscalerKind kind = Upscalers.Resolve(Cfg.Upscaler);
-            if (kind == UpscalerKind.Off || kind == Upscalers.Running) return null;
+            if (kind == UpscalerKind.Off || kind == Upscalers.Running)
+            {
+                DlssDriver.Instance?.CancelSwitch();
+                return null;
+            }
             string reason = Availability.Reason(Upscalers.FeatureOf(kind));
-            if (reason != null) return reason;
+            if (reason != null)
+            {
+                DlssDriver.Instance?.CancelSwitch();
+                return reason;
+            }
             if (DlssDriver.Instance != null) DlssDriver.Instance.SwitchProvider(kind);
             else { ReinitNative(kind); if (Available) DlssDriver.Create(); }
             return null;
@@ -267,7 +354,8 @@ namespace Renderforge
             var m = Instance;
             if (m == null) return "mod not enabled";
             UpscalerKind want;
-            if (!Enum.TryParse(name, true, out want)) return "bad upscaler '" + name + "' (Off / Auto / DLSS / FSR / XeSS)";
+            if (!Enum.TryParse(name, true, out want) || !Enum.IsDefined(typeof(UpscalerKind), want))
+                return "bad upscaler '" + name + "' (Off / Auto / DLSS / FSR / XeSS)";
             m.Cfg.Upscaler = want;
             if (want == UpscalerKind.Off) m.Cfg.Mode = RenderforgeMode.Off;
             else if (m.Cfg.Mode == RenderforgeMode.Off) m.Cfg.Mode = RenderforgeMode.Auto;
@@ -321,7 +409,7 @@ namespace Renderforge
         {
             configDirty = true;
             lastConfigChange = Time.unscaledTime;
-            if (saver != null) return;
+            if (saver != null) { saver.enabled = true; return; }
             var go = new GameObject("RenderforgeConfigSaver") { hideFlags = HideFlags.HideAndDontSave };
             UnityEngine.Object.DontDestroyOnLoad(go);
             saver = go.AddComponent<ConfigSaver>();
@@ -331,6 +419,7 @@ namespace Renderforge
         {
             if (!configDirty) return;
             configDirty = false;
+            if (saver != null) saver.enabled = false;
             ConfigWrites++;
             try { ModManager.GetInstance().SaveModConfig(); }
             catch (Exception ex) { Instance?.Logger.LogError("Renderforge config save failed: " + ex.Message); }
@@ -356,6 +445,12 @@ namespace Renderforge
         {
             var m = Instance;
             if (m == null) return "mod not enabled";
+            if (m.Cfg.Upscaler == UpscalerKind.Off)
+            {
+                m.Cfg.Mode = RenderforgeMode.Off;
+                m.Logger.LogInfo("DLSS hotkey ignored: upscaler is Off");
+                return "upscaler is Off | " + GetStatus();
+            }
             if (m.Cfg.Mode == RenderforgeMode.Off) m.Cfg.Mode = lastOn;
             else { lastOn = m.Cfg.Mode; m.Cfg.Mode = RenderforgeMode.Off; }
             m.Logger.LogInfo("DLSS hotkey: mode = " + m.Cfg.Mode);
@@ -378,7 +473,10 @@ namespace Renderforge
         {
             var m = Instance;
             if (m == null) return "mod not enabled";
-            m.Cfg.OverlayPosition = (OverlayCorner)Enum.Parse(typeof(OverlayCorner), corner, true);
+            OverlayCorner c;
+            if (!Enum.TryParse(corner, true, out c) || !Enum.IsDefined(typeof(OverlayCorner), c))
+                return "bad overlay corner '" + corner + "'";
+            m.Cfg.OverlayPosition = c;
             m.Cfg.ShowOverlay = true;
             Overlay.Apply(m.Cfg);
             return "overlay=" + m.Cfg.ShowOverlay + " at " + m.Cfg.OverlayPosition;
@@ -403,8 +501,14 @@ namespace Renderforge
         {
             var m = Instance;
             if (m == null) return "mod not enabled";
-            m.Cfg.Mode = (RenderforgeMode)Enum.Parse(typeof(RenderforgeMode), mode, true);
-            Diagnostics.View = (DebugView)Enum.Parse(typeof(DebugView), view, true);
+            RenderforgeMode rm;
+            DebugView dv;
+            if (!Enum.TryParse(mode, true, out rm) || !Enum.IsDefined(typeof(RenderforgeMode), rm))
+                return "bad mode '" + mode + "'";
+            if (!Enum.TryParse(view, true, out dv) || !Enum.IsDefined(typeof(DebugView), dv))
+                return "bad view '" + view + "'";
+            m.Cfg.Mode = m.Cfg.Upscaler == UpscalerKind.Off ? RenderforgeMode.Off : rm;
+            Diagnostics.View = dv;
             m.AttachAndApply();
             return GetStatus();
         }
@@ -462,7 +566,8 @@ namespace Renderforge
             var m = Instance;
             if (m == null) return "mod not enabled";
             LutPreset value;
-            if (!Enum.TryParse(preset, true, out value)) return "bad LUT preset '" + preset + "'";
+            if (!Enum.TryParse(preset, true, out value) || !Enum.IsDefined(typeof(LutPreset), value))
+                return "bad LUT preset '" + preset + "'";
             m.Cfg.Lut = value;
             m.Cfg.LutStrength = Mathf.Clamp(strength, 0, 100);
             m.AttachAndApply();
@@ -532,7 +637,8 @@ namespace Renderforge
             var m = Instance;
             if (m == null) return "mod not enabled";
             FrameGenMode fg;
-            if (!Enum.TryParse(mode, true, out fg)) return "bad mode '" + mode + "' (Off / X2 / X3 / X4)";
+            if (!Enum.TryParse(mode, true, out fg) || !Enum.IsDefined(typeof(FrameGenMode), fg))
+                return "bad mode '" + mode + "' (Off / X2 / X3 / X4)";
             m.Cfg.FrameGen = fg;
             FrameGen.Apply(m.Cfg);
             SaveConfig();
