@@ -36,3 +36,49 @@ struct FgReflexLatch
     // (the SDK is up for the process).
     void NewChain() { skip = 0; fails = 0; InterlockedExchange(&bad, 0); }
 };
+
+// FSR-FG callback Dispatch watchdog (FgFsr.cpp OnGenerate): counts consecutive non-OK Dispatches while enabled
+// regardless of d->reset (AMD's proxy swapchain keeps reset=true until a Dispatch succeeds).
+struct FgFsrGenWatchdog
+{
+    enum { kFailMax = 30 };
+    volatile LONG fails;
+    volatile LONG dead;
+
+    void Reset() { InterlockedExchange(&fails, 0); }
+    void Clear() { fails = 0; dead = 0; }
+    bool IsDead() { return InterlockedCompareExchange(&dead, 0, 0) != 0; }
+    // Returns true on the transition that trips `dead`; *outFails receives the new streak count (0 if ok or disabled).
+    bool Record(bool ok, bool enabled, LONG* outFails = NULL)
+    {
+        if (ok) { InterlockedExchange(&fails, 0); if (outFails) *outFails = 0; return false; }
+        if (!enabled) { if (outFails) *outFails = 0; return false; }
+        const LONG n = InterlockedIncrement(&fails);
+        if (outFails) *outFails = n;
+        return n >= kFailMax && InterlockedExchange(&dead, 1) == 0;
+    }
+};
+
+// XeSS-FG result helpers & generation watchdog (FgXess.cpp): config/tag calls accept non-negative warnings;
+// interpolation status accepts only SUCCESS (0) or WARNING_OLD_DRIVER (2). Interpolation-skipping warnings
+// (TOO_FEW_FRAMES=3, FRAMES_ID_MISMATCH=4, MISSING_PRESENT_STATUS=5, RESOURCE_SIZES_MISMATCH=6) and persistent
+// GetLastPresentStatus failures count toward kFailMax.
+inline bool XefgConfigOk(int r) { return r >= 0; }
+inline bool XefgGenOk(int r) { return r == 0 || r == 2; }
+
+struct FgXessGenWatchdog
+{
+    enum { kFailMax = 30, kErrInProgress = -9 };
+    int fails;
+
+    void Reset() { fails = 0; }
+    bool RecordSetIdFail(bool lastReset) { return !lastReset && ++fails >= kFailMax; }
+    // queryRc = GetLastPresentStatus result, genRc = st.frameGenResult (ignored when queryRc != 0).
+    bool RecordPresent(int queryRc, int genRc, bool setIdFailed, bool lastReset)
+    {
+        if (setIdFailed) return false;
+        if (queryRc != 0) return ++fails >= kFailMax;
+        if (XefgGenOk(genRc)) { fails = 0; return false; }
+        return !lastReset && genRc != kErrInProgress && ++fails >= kFailMax;
+    }
+};

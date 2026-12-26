@@ -37,7 +37,7 @@ namespace Renderforge
     /// (PoseLag: pose, moved objects and the near/far split). Frame generation keeps the overlay: the markers are in the back buffer and
     /// not in the hud-less colour the generators are handed, which is what every SDK documents for UI (Blocker).
     /// Everything is restored on release; an exception anywhere here disables the overlay until the next level start, never the upscaler.</summary>
-    internal static class GeoMarkerOverlay
+    internal static partial class GeoMarkerOverlay
     {
         // New marker objects arrive through Harmony seams (GeoSiteVisuals_* patches below: a site enabled, a highlight /
         // mission / diplomatic / details object spawned under a known one) and are walked the same frame, one site each.
@@ -562,7 +562,7 @@ namespace Renderforge
             if (cursor >= n) cursor = 0;
             Vector3 c = geo.transform.position, g = GlobeUnits.GlobeCenter;
             float r = GlobeUnits.GlobeRadius, r2 = r * r;
-            for (int k = (n + 3) / 4; k > 0; k--)
+            for (int k = HorizonBatchSize(n); k > 0; k--)
             {
                 var v = active[cursor];
                 cursor = (cursor + 1) % n;

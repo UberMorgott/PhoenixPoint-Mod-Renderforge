@@ -241,91 +241,66 @@ namespace Renderforge.Tests
             Assert.Equal("\"workshopitem\"\n{\n\t\"changenote\" \"v1.7 - clean\"\n}\n", second);
         }
 
-        // ---- Audit fixes: XeSS jitter phases, GeoMarkerOverlay ceiling batch, Overlay state/mode ----
-
-        private static int JitterPhaseCount(int outWidth, int renderWidth, bool isXess)
-        {
-            if (renderWidth <= 0 || outWidth <= 0) return 8;
-            float ratio = (float)outWidth / renderWidth;
-            float phases = 8f * ratio * ratio;
-            return Math.Max(8, isXess ? (int)MathF.Ceiling(phases) : (int)MathF.Round(phases));
-        }
+        // ---- Production pure logic: XeSS jitter phases, GeoMarkerOverlay horizon batch, Overlay state/mode ----
 
         [Theory]
-        [InlineData(1920, 1130, true, 24)]   // 8 * (1920/1130)^2 = 23.096 -> XeSS requires ceil = 24
-        [InlineData(1920, 1130, false, 23)]
-        [InlineData(1920, 1920, true, 8)]
-        [InlineData(1920, 1280, true, 18)]
-        [InlineData(2560, 1707, true, 18)]
-        [InlineData(3840, 1280, true, 72)]
-        [InlineData(1920, 0, true, 8)]
-        public void JitterPhaseCountUsesCeilingForXess(int outW, int renderW, bool isXess, int expected)
+        [InlineData(1920, 1130, UpscalerKind.XeSS, 24)]   // 8 * (1920/1130)^2 = 23.096 -> XeSS requires ceil = 24
+        [InlineData(1920, 1130, UpscalerKind.DLSS, 23)]
+        [InlineData(1920, 1130, UpscalerKind.FSR, 23)]
+        [InlineData(1920, 1920, UpscalerKind.XeSS, 8)]
+        [InlineData(1920, 1280, UpscalerKind.XeSS, 18)]
+        [InlineData(2560, 1707, UpscalerKind.XeSS, 18)]
+        [InlineData(3840, 1280, UpscalerKind.XeSS, 72)]
+        [InlineData(1920, 0, UpscalerKind.XeSS, 8)]
+        public void JitterPhaseCountUsesCeilingForXess(int outW, int renderW, UpscalerKind provider, int expected)
         {
-            Assert.Equal(expected, JitterPhaseCount(outW, renderW, isXess));
+            Assert.Equal(expected, DlssDriver.JitterPhaseCount(outW, renderW, provider));
         }
 
         [Fact]
         public void GeoMarkerCeilingBatchFinishesWithinFourFrames()
         {
-            Assert.Equal(2, (7 + 3) / 4);
+            Assert.Equal(2, GeoMarkerOverlay.HorizonBatchSize(7));
             for (int n = 1; n <= 100; n++)
             {
-                int perFrame = (n + 3) / 4;
+                int perFrame = GeoMarkerOverlay.HorizonBatchSize(n);
                 Assert.True(perFrame >= 1);
                 int frames = (n + perFrame - 1) / perFrame;
                 Assert.True(frames <= 4, $"n={n} took {frames} frames with batch={perFrame}");
             }
         }
 
-        private static string EffectiveModeName(RenderforgeMode mode, string running)
-        {
-            return mode switch
-            {
-                RenderforgeMode.Off => "Off",
-                RenderforgeMode.Auto => "Auto",
-                RenderforgeMode.DLAA => running == "DLSS" ? "DLAA" : "NativeAA",
-                RenderforgeMode.Quality => "Quality",
-                RenderforgeMode.Balanced => "Balanced",
-                RenderforgeMode.Performance => "Performance",
-                RenderforgeMode.UltraPerformance => "UltraPerformance",
-                RenderforgeMode.UltraQuality => running == "XeSS" ? "UltraQuality" : "Quality",
-                RenderforgeMode.UltraQualityPlus => running == "XeSS" ? "UltraQualityPlus" : "Quality",
-                _ => "Off",
-            };
-        }
-
-        private static string FgStateLabel(bool flowing, bool providerGenerating, int builtMultiplier, int baseFps, int presentedFps)
-        {
-            if (!flowing || !providerGenerating) return "paused";
-            if (baseFps > 0 && presentedFps >= (int)MathF.Round(baseFps * 1.25f) && presentedFps > baseFps + 2)
-                return builtMultiplier == 2 ? "2x" : builtMultiplier == 3 ? "3x" : builtMultiplier == 4 ? "4x" : "?";
-            return "armed";
-        }
-
         [Theory]
-        [InlineData(RenderforgeMode.UltraQuality, "XeSS", "UltraQuality")]
-        [InlineData(RenderforgeMode.UltraQualityPlus, "XeSS", "UltraQualityPlus")]
-        [InlineData(RenderforgeMode.UltraQuality, "DLSS", "Quality")]
-        [InlineData(RenderforgeMode.UltraQualityPlus, "FSR", "Quality")]
-        [InlineData(RenderforgeMode.DLAA, "DLSS", "DLAA")]
-        [InlineData(RenderforgeMode.DLAA, "FSR", "NativeAA")]
-        public void OverlayEffectiveModeMapsXessOnlyPresetsOnOtherProviders(RenderforgeMode mode, string running, string expected)
+        [InlineData(RenderforgeMode.UltraQuality, UpscalerKind.XeSS, "UltraQuality")]
+        [InlineData(RenderforgeMode.UltraQualityPlus, UpscalerKind.XeSS, "UltraQualityPlus")]
+        [InlineData(RenderforgeMode.UltraQuality, UpscalerKind.DLSS, "Quality")]
+        [InlineData(RenderforgeMode.UltraQualityPlus, UpscalerKind.FSR, "Quality")]
+        [InlineData(RenderforgeMode.DLAA, UpscalerKind.DLSS, "DLAA")]
+        [InlineData(RenderforgeMode.DLAA, UpscalerKind.FSR, "NativeAA")]
+        public void OverlayEffectiveModeMapsXessOnlyPresetsOnOtherProviders(RenderforgeMode mode, UpscalerKind running, string expected)
         {
-            Assert.Equal(expected, EffectiveModeName(mode, running));
+            Assert.Equal(expected, Overlay.EffectiveModeName(mode, running));
         }
 
         [Theory]
         [InlineData(false, true, 2, 60, 60, "paused")]
         [InlineData(true, false, 2, 60, 60, "paused")]
         [InlineData(true, true, 2, 60, 0, "armed")]
-        [InlineData(true, true, 2, 60, 60, "armed")]     // generated == 0 (e.g. unfocused window)
-        [InlineData(true, true, 3, 60, 61, "armed")]     // 1 fps window jitter must not show 3x
+        [InlineData(true, true, 2, 60, 60, "armed")]       // generated == 0 (e.g. unfocused window)
+        [InlineData(true, true, 3, 60, 61, "armed")]       // 1 fps window jitter must not show 3x
         [InlineData(true, true, 2, 60, 118, "2x")]
         [InlineData(true, true, 3, 60, 175, "3x")]
         [InlineData(true, true, 4, 60, 235, "4x")]
-        public void OverlayFgStateLabelDistinguishesPausedArmedAndGenerating(bool flowing, bool providerGenerating, int mult, int baseFps, int presentedFps, string expected)
+        [InlineData(true, true, 4, 60, 76, "4x (1.3x)")]   // achieved 1.27x must not claim full 4x
+        [InlineData(true, true, 4, 60, 120, "4x (2.0x)")]
+        [InlineData(true, true, 2, 60, 84, "2x (1.4x)")]
+        [InlineData(true, true, 0, 60, 118, "2.0x")]       // unknown multiplier falls back to measured ratio
+        public void OverlayFgStateLabelDistinguishesPausedArmedAchievedAndTarget(bool flowing, bool providerGenerating, int mult, int baseFps, int presentedFps, string expected)
         {
-            Assert.Equal(expected, FgStateLabel(flowing, providerGenerating, mult, baseFps, presentedFps));
+            Assert.Equal(expected, Overlay.FgStateLabel(flowing, providerGenerating, mult, baseFps, presentedFps));
+            var sb = new StringBuilder(32);
+            Overlay.AppendFgState(sb, flowing, providerGenerating, mult, baseFps, presentedFps);
+            Assert.Equal(expected, sb.ToString());
         }
     }
 }

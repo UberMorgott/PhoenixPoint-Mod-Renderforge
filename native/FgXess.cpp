@@ -48,6 +48,7 @@
 #include "Fg.h"
 #include "RenderforgeNative.h"
 #include "D3D12Owned.h"
+#include "FgLatch.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -104,8 +105,11 @@ void Mark(xell_context_handle_t ll, unsigned id, xell_latency_marker_type_t m)
     if (r != XELL_RESULT_SUCCESS && InterlockedIncrement(&g_markFails) <= 32)
         FgLog("xess: xellAddMarkerData(id %u, marker %d) %d - newest slept id %ld (%ld ahead), tid %u", id, (int)m, (int)r, (long)g_sleptId, (long)g_sleptId - (long)id, (unsigned)GetCurrentThreadId());
 }
-// XeSS-FG reports warnings as positive codes (xefg_swapchain.h: WARNING_* > 0): the call took effect.
-bool XefgOk(xefg_swapchain_result_t r) { return (int)r >= 0; }
+static_assert(XEFG_SWAPCHAIN_RESULT_SUCCESS == 0
+    && XEFG_SWAPCHAIN_RESULT_WARNING_OLD_DRIVER == 2
+    && XEFG_SWAPCHAIN_RESULT_WARNING_RESOURCE_SIZES_MISMATCH == 6
+    && XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS == FgXessGenWatchdog::kErrInProgress,
+    "xefg_swapchain_result_t enum values changed");
 
 // xellSleep (the sleeping thread: main, or the render thread under the diagnostic render pacing) and xellSetSleepMode
 // (the presenting thread) never run inside XeLL together. g_sleepLock guards the STATE WORD only and is never held
@@ -174,8 +178,9 @@ struct ProviderXess : IFgProvider
     enum { kSleepWaitMs = 100 };           // the longest Quiescent waits for the sleeping thread to leave xellSleep
     // SDK refusals in a row (file header SDK RESULTS; pinned threads only): xellSetSleepMode, xefgSwapChainSetEnabled(1),
     // Prepares whose tags / constants the SDK refused, and Presents whose SetPresentId / frameGenResult errored.
-    enum { kSdkFailMax = 8, kInputFailMax = 120, kGenFailMax = 30 };
-    int                     modeFails, enableFails, inputFails, inputBad, genFails, setIdFailed, lastReset;
+    enum { kSdkFailMax = 8, kInputFailMax = 120 };
+    int                     modeFails, enableFails, inputFails, inputBad, setIdFailed, lastReset;
+    FgXessGenWatchdog       genWatch;
     volatile LONG           dead;
     unsigned                epoch;         // the host's chain generation this provider was created for (FgSetup::epoch)
     // XeLL sleep mode: low latency on + minimumIntervalUs for the PRESENTED rate (XeLL halves the rendered rate itself
@@ -204,7 +209,7 @@ struct ProviderXess : IFgProvider
         for (int i = 0; i < kOpen; ++i) unfedId[i] = 0;
         fg = NULL; ll = NULL; proxy = NULL; backFmt = DXGI_FORMAT_UNKNOWN; outW = outH = 0; caps = 0; maxInterp = 0;
         enabled = 0; lastRc = 0; nextId = 0; presentId = 0; mainPacing = 1; marked = 1; generated = 0; warned = 0; version[0] = 0; wantUs = 0; appliedUs = -1; fgOn = 0; modeDeferred = 0;
-        modeFails = enableFails = inputFails = inputBad = genFails = setIdFailed = lastReset = 0; dead = 0; epoch = 0;
+        modeFails = enableFails = inputFails = inputBad = setIdFailed = lastReset = 0; genWatch.Reset(); dead = 0; epoch = 0;
     }
 
     // Pinned threads. The provider failed for good: nothing more is asked of the SDK for this chain except its teardown.
@@ -258,7 +263,7 @@ struct ProviderXess : IFgProvider
         // Before init only maxSupportedInterpolations is reported (xefg_swapchain.h:339-340); 1 on non-Intel GPUs.
         xefg_swapchain_properties_t props = {};
         r = xefgSwapChainGetProperties(fg, &props);
-        const bool measured = XefgOk(r) && props.maxSupportedInterpolations;
+        const bool measured = XefgConfigOk((int)r) && props.maxSupportedInterpolations;
         if (measured) g_maxInterp = props.maxSupportedInterpolations;
         maxInterp = g_maxInterp;
         caps = maxInterp ? CapsFor(maxInterp) : 0u;
@@ -287,7 +292,7 @@ struct ProviderXess : IFgProvider
         if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS || !proxy) { FgLog("xess: GetSwapChainPtr %d", (int)r); proxy = NULL; return Fail(FG_ERR_NO_SWAPCHAIN); }
         s.factory->MakeWindowAssociation(child, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
         r = xefgSwapChainSetUiCompositionState(fg, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED);
-        if (!XefgOk(r)) FgLog("xess: SetUiCompositionState %d - the HUD is interpolated with the frame", (int)r);
+        if (!XefgConfigOk((int)r)) FgLog("xess: SetUiCompositionState %d - the HUD is interpolated with the frame", (int)r);
 
         // No xellSetSleepMode here: Create runs on the main thread while Unity renders, and nothing this thread can
         // do proves the GPU idle (xell guide :131). appliedUs stays -1 = WantsQuiescent(): the first Present of the
@@ -314,7 +319,7 @@ struct ProviderXess : IFgProvider
         rd.pResource = res;
         rd.incomingState = D3D12_RESOURCE_STATE_COMMON;
         xefg_swapchain_result_t r = xefgSwapChainD3D12TagFrameResource(fg, list, presentId, &rd);
-        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { lastRc = (int)r; if (!XefgOk(r)) inputBad = 1; if (warned < 8) { ++warned; FgLog("xess: tag %s %d", what, (int)r); } }
+        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { lastRc = (int)r; if (!XefgConfigOk((int)r)) inputBad = 1; if (warned < 8) { ++warned; FgLog("xess: tag %s %d", what, (int)r); } }
     }
 
     // The sleeping thread: a fresh id, xellSleep (first call for a new id), SIMULATION_START. The sleep mode is not
@@ -404,7 +409,7 @@ struct ProviderXess : IFgProvider
     {
         const xefg_swapchain_result_t r = FgTestSdkFail("xefg_enable") ? XEFG_SWAPCHAIN_RESULT_ERROR_UNKNOWN
                                                                           : xefgSwapChainSetEnabled(fg, 1u);   // thread-safe (guide :1098-1107)
-        if (!XefgOk(r)) {
+        if (!XefgConfigOk((int)r)) {
             ++enableFails;
             FgLog("xess: xefgSwapChainSetEnabled(1) REFUSED %d (%d of %d in a row) - frame generation stays off, no frame is tagged", (int)r, enableFails, (int)kSdkFailMax);
             if (enableFails >= kSdkFailMax) GiveUp("xefgSwapChainSetEnabled(1)", (int)r);
@@ -560,7 +565,7 @@ struct ProviderXess : IFgProvider
                           c.motionVectorScaleX, c.motionVectorScaleY, c.resetHistory, c.frameRenderTime, presentId, enabled);
         }
         xefg_swapchain_result_t r = xefgSwapChainTagFrameConstants(fg, presentId, &c);
-        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { lastRc = (int)r; if (!XefgOk(r)) inputBad = 1; if (warned < 8) { ++warned; FgLog("xess: tag constants %d", (int)r); } }
+        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { lastRc = (int)r; if (!XefgConfigOk((int)r)) inputBad = 1; if (warned < 8) { ++warned; FgLog("xess: tag constants %d", (int)r); } }
         // Still prepared: presentId advanced and XeLL's SIMULATION/RENDERSUBMIT_START markers are out, so this frame's
         // Present must follow to close them. One refused input costs that frame its interpolation (the SDK validates
         // per present id); inputs refused kInputFailMax frames in a row are a provider that generates nothing while
@@ -576,10 +581,10 @@ struct ProviderXess : IFgProvider
     {
         if (!fg) return 0;
         const xefg_swapchain_result_t r = xefgSwapChainSetPresentId(fg, presentId);
-        setIdFailed = !XefgOk(r) ? 1 : 0;
+        setIdFailed = !XefgConfigOk((int)r) ? 1 : 0;
         if (setIdFailed) {
             lastRc = (int)r;
-            if (!lastReset && ++genFails >= kGenFailMax) GiveUp("xefgSwapChainSetPresentId", (int)r);
+            if (genWatch.RecordSetIdFail(lastReset != 0)) GiveUp("xefgSwapChainSetPresentId", (int)r);
             if (warned < 8) { ++warned; FgLog("xess: SetPresentId(%u) %d - this Present is not matched to its tags", presentId, (int)r); }
         }
         return 0;
@@ -602,16 +607,19 @@ struct ProviderXess : IFgProvider
         EndSkipped();
         if (marked == 1) { marked = 2; Mark(ll, presentId, XELL_PRESENT_END); if (mainPacing && presentId > closedId) closedId = presentId; }
         xefg_swapchain_present_status_t st = {};
-        if (xefgSwapChainGetLastPresentStatus(fg, &st) != XEFG_SWAPCHAIN_RESULT_SUCCESS) { setIdFailed = 0; return; }
+        const xefg_swapchain_result_t qr = xefgSwapChainGetLastPresentStatus(fg, &st);
+        const bool badId = setIdFailed != 0;
+        setIdFailed = 0;
+        if (qr != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+            lastRc = (int)qr;
+            if (genWatch.RecordPresent((int)qr, 0, badId, lastReset != 0)) GiveUp("xefgSwapChainGetLastPresentStatus", (int)qr);
+            if (warned < 8) { ++warned; FgLog("xess: GetLastPresentStatus %d", (int)qr); }
+            return;
+        }
         lastRc = (int)st.frameGenResult;
         if (st.framesPresented > 1) { generated += st.framesPresented - 1; FgPresentedAdd((int)st.framesPresented - 1); }  // the host counts the real one
-        if (!setIdFailed) {
-            if (XefgOk(st.frameGenResult)) genFails = 0;
-            else if (!lastReset && st.frameGenResult != XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
-                if (++genFails >= kGenFailMax) GiveUp("xefgSwapChain frameGenResult", (int)st.frameGenResult);
-            }
-        }
-        setIdFailed = 0;
+        if (genWatch.RecordPresent(0, (int)st.frameGenResult, badId, lastReset != 0))
+            GiveUp("xefgSwapChain frameGenResult", (int)st.frameGenResult);
         if (st.frameGenResult != XEFG_SWAPCHAIN_RESULT_SUCCESS && warned < 8) { ++warned; FgLog("xess: frameGenResult %d (presented %u, enabled %u)", (int)st.frameGenResult, st.framesPresented, st.isFrameGenEnabled); }
     }
 
@@ -645,9 +653,9 @@ struct ProviderXess : IFgProvider
         if (!fg) return;
         if (!on) {
             enableFails = 0;                               // the "on" request is withdrawn: its run of refusals ends with it
-            genFails = 0;
+            genWatch.Reset();
             const xefg_swapchain_result_t r = xefgSwapChainSetEnabled(fg, 0u);   // thread-safe (guide :1098-1107)
-            if (XefgOk(r)) InterlockedExchange(&fgOn, 0);
+            if (XefgConfigOk((int)r)) InterlockedExchange(&fgOn, 0);
             else FgLog("xess: xefgSwapChainSetEnabled(0) REFUSED %d - the SDK still has frame generation on (fgOn %ld); nothing is fed to it", (int)r, InterlockedCompareExchange(&fgOn, 0, 0));
         }
         else if (InterlockedCompareExchange(&appliedUs, 0, 0) >= 0 && !InterlockedCompareExchange(&fgOn, 0, 0) && !InterlockedCompareExchange(&dead, 0, 0)) EnableFg();

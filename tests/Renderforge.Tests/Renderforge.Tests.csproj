@@ -15,6 +15,7 @@
     <Compile Include="LocalizationTests.cs" />
     <Compile Include="HelperTests.cs" />
     <Compile Include="..\..\src\DlssMode.cs" Link="DlssMode.cs" />
+    <Compile Include="..\..\src\PureLogic.cs" Link="PureLogic.cs" />
     <Compile Include="..\..\src\Localization\Csv.cs" Link="Localization\Csv.cs" />
     <Compile Include="..\..\src\Localization\StringTable.cs" Link="Localization\StringTable.cs" />
     <EmbeddedResource Include="..\..\src\Localization\strings.csv" LogicalName="Renderforge.strings.csv" />

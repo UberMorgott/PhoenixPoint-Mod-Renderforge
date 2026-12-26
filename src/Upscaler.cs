@@ -2,9 +2,6 @@ using System.IO;
 
 namespace Renderforge
 {
-    /// <summary>Which upscaler the player asked for. Auto resolves per renderer + GPU (see Resolve).</summary>
-    public enum UpscalerKind { Off, Auto, DLSS, FSR, XeSS }
-
     /// <summary>Everything that depends on WHICH upscaler is active: the Auto order, the provider id handed to the
     /// shim, the quality labels and the display name. One place, so the pickers, the overlay and the driver agree.
     /// Switching provider is live: DlssDriver.SwitchProvider releases the generation, RenderforgeMod.ReinitNative

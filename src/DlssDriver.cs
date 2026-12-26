@@ -8,7 +8,7 @@ namespace Renderforge
     /// <summary>Rendering driver (docs/DESIGN.md "Renderforge.dll"). Lives on a persistent GameObject and drives the scene camera
     /// it was attached to: scene camera -> colorRT (render res) -> [CB BeforeImageEffects: copy MV + depth] -> PPv2 ->
     /// [CB AfterEverything: native event 2 -> outRT] -> present camera [CB: Blit outRT -> backbuffer] -> HUD.</summary>
-    public class DlssDriver : MonoBehaviour
+    public partial class DlssDriver : MonoBehaviour
     {
         public static DlssDriver Instance { get; private set; }
 
@@ -964,15 +964,6 @@ namespace Renderforge
             d[4] = m.m01; d[5] = m.m11; d[6] = m.m21; d[7] = m.m31;
             d[8] = m.m02; d[9] = m.m12; d[10] = m.m22; d[11] = m.m32;
             d[12] = m.m03; d[13] = m.m13; d[14] = m.m23; d[15] = m.m33;
-        }
-
-        internal static int JitterPhaseCount(int outWidth, int renderWidth, UpscalerKind provider)
-        {
-            if (renderWidth <= 0 || outWidth <= 0) return 8;
-            float ratio = (float)outWidth / renderWidth;
-            float phases = 8f * ratio * ratio;
-            // XeSS requires at least ceil(8 * (outW / renderW)^2) jitter phases (e.g. 1920 -> 1130 = 23.096 -> 24).
-            return Mathf.Max(8, provider == UpscalerKind.XeSS ? Mathf.CeilToInt(phases) : Mathf.RoundToInt(phases));
         }
 
         private static void Halton(int index, out float x, out float y)

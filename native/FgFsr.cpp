@@ -20,6 +20,7 @@
 #include "RenderforgeNative.h"
 #include "D3D12Owned.h"
 #include "FfxLoader.h"
+#include "FgLatch.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -64,9 +65,7 @@ struct ProviderFsr : IFgProvider
     int                 hudlessWarned;
     unsigned            epoch;         // the host's chain generation this provider was created for (FgSetup::epoch)
     int                 cfgWarned;     // refused Configure / prepare dispatches logged so far (capped)
-    enum { kGenFailMax = 30 };
-    volatile LONG       genFails;      // consecutive OnGenerate Dispatch failures (excluding resets/disabled)
-    volatile LONG       dead;          // 1 once genFails hit kGenFailMax: Prepare stops, watchdog drops provider
+    FgFsrGenWatchdog    genWatch;      // consecutive OnGenerate Dispatch failures while enabled -> dead
     char                version[64];
     char                scVersion[64];
 
@@ -84,7 +83,7 @@ struct ProviderFsr : IFgProvider
     {
         fn = NULL; fgCtx = NULL; scCtx = NULL; proxy = NULL; device = NULL; queue = NULL;
         backFmt = DXGI_FORMAT_UNKNOWN; outW = outH = 0; enabled = 0; lastRc = 0;
-        preparedId = generatedId = ~0ull; generated = 0; hudlessWarned = 0; epoch = 0; cfgWarned = 0; genFails = 0; dead = 0; version[0] = 0; scVersion[0] = 0;
+        preparedId = generatedId = ~0ull; generated = 0; hudlessWarned = 0; epoch = 0; cfgWarned = 0; genWatch.Clear(); version[0] = 0; scVersion[0] = 0;
         memset(&descFg, 0, sizeof(descFg)); memset(&descVer, 0, sizeof(descVer));
         memset(&descBackend, 0, sizeof(descBackend)); memset(&descOverride, 0, sizeof(descOverride));
         memset(&descSc, 0, sizeof(descSc)); memset(&descScVer, 0, sizeof(descScVer)); memset(&scDesc, 0, sizeof(scDesc));
@@ -93,8 +92,8 @@ struct ProviderFsr : IFgProvider
     int Id() const { return FG_PROVIDER_FSR; }
     unsigned Caps() const { return FG_CAP_2X; }        // numGeneratedFrames = 1, as the SDK sample (fsrapirendermodule.cpp:1612)
     const char* Name() const { return "fsr"; }
-    int PacerState() { return fgCtx && !InterlockedCompareExchange(&dead, 0, 0) ? FG_PACER_GENERATING : 0; }
-    bool Dead() { return InterlockedCompareExchange(&dead, 0, 0) != 0; }
+    int PacerState() { return fgCtx && !genWatch.IsDead() ? FG_PACER_GENERATING : 0; }
+    bool Dead() { return genWatch.IsDead(); }
 
     // Enumerate the FG providers this device offers and pick the first analytical (3.1.x) one; 0 = let the loader choose.
     uint64_t PickAnalyticalVersion()
@@ -229,7 +228,7 @@ struct ProviderFsr : IFgProvider
         ffxReturnCode_t rc = p->fn->Dispatch(&p->fgCtx, &d->header);
         p->lastRc = (int)rc;
         if (rc == FFX_API_RETURN_OK) {
-            InterlockedExchange(&p->genFails, 0);
+            p->genWatch.Record(true, p->enabled != 0);
             if (d->numGeneratedFrames > 0) {
                 ++p->generated;
                 FgPresentedAdd((int)d->numGeneratedFrames);        // the proxy presents these itself; the host counts the real one
@@ -238,11 +237,12 @@ struct ProviderFsr : IFgProvider
         } else {
             // Explicitly zero numGeneratedFrames so the proxy swapchain never queues a stale interpolation buffer.
             d->numGeneratedFrames = 0;
-            if (p->enabled && !d->reset) {
-                const LONG fails = InterlockedIncrement(&p->genFails);
-                if (fails == 1 || fails == kGenFailMax)
-                    FgLog("fsr: callback dispatch %u (%ld of %d in a row)", rc, (long)fails, (int)kGenFailMax);
-                if (fails >= kGenFailMax && InterlockedExchange(&p->dead, 1) == 0)
+            if (p->enabled) {
+                LONG fails = 0;
+                const bool tripped = p->genWatch.Record(false, true, &fails);
+                if (fails == 1 || fails == FgFsrGenWatchdog::kFailMax)
+                    FgLog("fsr: callback dispatch %u (%ld of %d in a row, reset=%d)", rc, (long)fails, (int)FgFsrGenWatchdog::kFailMax, (int)d->reset);
+                if (tripped)
                     FgLog("fsr: callback dispatch kept failing (last %u) - provider FAILED for this chain: no frame is prepared any more", rc);
             } else if (p->cfgWarned < 16) {
                 ++p->cfgWarned;
@@ -262,7 +262,7 @@ struct ProviderFsr : IFgProvider
         ID3D12Resource* depth = FgDepth12();
         ID3D12Resource* mv = FgMv12();
         if (!fgCtx || !o || !depth || !mv) return false;
-        if (f.epoch != epoch || InterlockedCompareExchange(&dead, 0, 0)) return false;
+        if (f.epoch != epoch || genWatch.IsDead()) return false;
 
         ffxConfigureDescFrameGeneration cfg = {};
         cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -328,7 +328,7 @@ struct ProviderFsr : IFgProvider
     // The proxy generates inside its own Present (OnGenerate): nothing to do here.
     int Generate(const FgFrame&, ID3D12Resource*, IDXGISwapChain4*, UINT, UINT) { return 0; }
 
-    void SetEnabled(bool on) { enabled = on ? 1 : 0; if (!on) InterlockedExchange(&genFails, 0); }    // applied by the next Prepare's Configure
+    void SetEnabled(bool on) { enabled = on ? 1 : 0; if (!on) genWatch.Reset(); }    // applied by the next Prepare's Configure
     // AMD's order (frame-interpolation-api.md:318-337, frame-interpolation-swap-chain.md:262-268, :298-300):
     // Configure(off) on the proxy -> DestroyContext(frame generation) -> DestroyContext(swapchain) -> the application
     // releases the FINAL reference to the proxy. So the host keeps its reference across Destroy().

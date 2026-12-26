@@ -340,5 +340,34 @@ int main()
         Check(!l.bad && !l.skip && !l.fails && l.mode == 1 && l.us == 6944, "a new chain starts without the old chain's refusal or back-off; the accepted state is the SDK's");
         Check(ask(0, 0) == FgReflexLatch::kAccepted, "and its first request is issued at once");
     }
-    printf("retirement_probe: PASS %d checks (pinned/refused/success/re-enable/real WARP fence+resize/stale fence wake/deferred enable/quiescent point/event settling/capture retention/SDK refusal back-off/queue probe/stale chain epoch/reflex latch 120-144-120)\n", checks);
+    {
+        // FSR-FG callback Dispatch watchdog: failing first Dispatch (where AMD SDK keeps reset=true) must trip dead
+        // while enabled, whereas disabled provider failures must not trip dead.
+        FgFsrGenWatchdog fw = {};
+        for (int i = 0; i < 60; ++i) Check(!fw.Record(false, false) && !fw.IsDead() && fw.fails == 0, "fsr watchdog: disabled provider does not count");
+        for (int i = 0; i < 10; ++i) Check(!fw.Record(false, true), "fsr watchdog: sub-threshold failures");
+        Check(!fw.Record(true, true) && fw.fails == 0 && !fw.IsDead(), "fsr watchdog: success resets streak");
+        for (int i = 1; i < FgFsrGenWatchdog::kFailMax; ++i) {
+            LONG f = 0;
+            Check(!fw.Record(false, true, &f) && f == i && !fw.IsDead(), "fsr watchdog: counts consecutive enabled failures");
+        }
+        LONG f = 0;
+        Check(fw.Record(false, true, &f) && f == FgFsrGenWatchdog::kFailMax && fw.IsDead(), "fsr watchdog: trips dead at kFailMax");
+        Check(!fw.Record(false, true) && fw.IsDead(), "fsr watchdog: dead transition fires once");
+
+        // XeSS-FG result split & watchdog: interpolation-skipping warnings and GetLastPresentStatus failures trip GiveUp.
+        Check(XefgConfigOk(0) && XefgConfigOk(2) && XefgConfigOk(6) && !XefgConfigOk(-1), "xess: XefgConfigOk accepts non-negative warnings");
+        Check(XefgGenOk(0) && XefgGenOk(2) && !XefgGenOk(3) && !XefgGenOk(4) && !XefgGenOk(5) && !XefgGenOk(6) && !XefgGenOk(-1), "xess: XefgGenOk rejects interpolation-skipping warnings");
+        FgXessGenWatchdog xw = {};
+        for (int i = 1; i < FgXessGenWatchdog::kFailMax; ++i)
+            Check(!xw.RecordPresent(0, 6, false, false) && xw.fails == i, "xess watchdog: WARNING_RESOURCE_SIZES_MISMATCH counts");
+        Check(xw.RecordPresent(0, 6, false, false), "xess watchdog: persistent WARNING_RESOURCE_SIZES_MISMATCH trips at kFailMax");
+        Check(!xw.RecordPresent(0, 0, false, false) && xw.fails == 0, "xess watchdog: SUCCESS resets streak");
+        Check(!xw.RecordPresent(0, 6, false, true) && xw.fails == 0, "xess watchdog: single reset-frame warning ignored");
+        Check(!xw.RecordPresent(0, 6, true, false) && xw.fails == 0, "xess watchdog: setIdFailed skips double-count");
+        for (int i = 1; i < FgXessGenWatchdog::kFailMax; ++i)
+            Check(!xw.RecordPresent(5, 0, false, false) && xw.fails == i, "xess watchdog: GetLastPresentStatus warning counts");
+        Check(xw.RecordPresent(-8, 0, false, false), "xess watchdog: persistent GetLastPresentStatus failure trips at kFailMax");
+    }
+    printf("retirement_probe: PASS %d checks (pinned/refused/success/re-enable/real WARP fence+resize/stale fence wake/deferred enable/quiescent point/event settling/capture retention/SDK refusal back-off/queue probe/stale chain epoch/reflex latch 120-144-120/fsr+xess watchdogs)\n", checks);
 }

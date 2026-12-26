@@ -10,7 +10,7 @@ namespace Renderforge
 {
     /// <summary>Benchmark overlay: one ScreenSpaceOverlay canvas (sortingOrder 30000, no raycaster, nothing is a raycast
     /// target) with a translucent box and four lines refreshed 4x/s. Font = the first HUD Text's font, else Arial.</summary>
-    public class Overlay : MonoBehaviour
+    public partial class Overlay : MonoBehaviour
     {
         private const float Margin = 6f, Pad = 6f, Refresh = 0.25f, Window = 0.5f;
         private static Overlay inst;
@@ -210,7 +210,7 @@ namespace Renderforge
                 sb.Append(FrameGen.ProviderName(FrameGen.Provider)).Append(' ');
                 bool providerGenerating = (Native.Fg_PacerState() & Native.FG_PACER_GENERATING) != 0;
                 int mult = Native.Fg_Caps() != 0 ? FrameGen.OutputMultiplier : 0;
-                sb.Append(FgStateLabel(FrameGen.Flowing, providerGenerating, mult, baseFps, FgFps));
+                AppendFgState(sb, FrameGen.Flowing, providerGenerating, mult, baseFps, FgFps);
             }
             else
             {
@@ -240,43 +240,6 @@ namespace Renderforge
             dst.Append(" out "); AppendFixed(dst, co, 2);
             dst.Append(" ms, wait "); AppendFixed(dst, rw, 2);
             dst.Append(" ms");
-        }
-
-        private static void AppendFixed(System.Text.StringBuilder dst, float v, int decimals)
-        {
-            if (float.IsNaN(v) || float.IsInfinity(v)) { dst.Append('0'); return; }
-            int scale = decimals == 1 ? 10 : 100;
-            int scaled = Mathf.RoundToInt(v * scale);
-            if (scaled < 0) { dst.Append('-'); scaled = -scaled; }
-            dst.Append(scaled / scale).Append('.');
-            int frac = scaled % scale;
-            if (decimals == 2 && frac < 10) dst.Append('0');
-            dst.Append(frac);
-        }
-
-        internal static string EffectiveModeName(RenderforgeMode m, UpscalerKind running)
-        {
-            switch (m)
-            {
-                case RenderforgeMode.Off: return "Off";
-                case RenderforgeMode.Auto: return "Auto";
-                case RenderforgeMode.DLAA: return running == UpscalerKind.DLSS ? "DLAA" : "NativeAA";
-                case RenderforgeMode.Quality: return "Quality";
-                case RenderforgeMode.Balanced: return "Balanced";
-                case RenderforgeMode.Performance: return "Performance";
-                case RenderforgeMode.UltraPerformance: return "UltraPerformance";
-                case RenderforgeMode.UltraQuality: return running == UpscalerKind.XeSS ? "UltraQuality" : "Quality";
-                case RenderforgeMode.UltraQualityPlus: return running == UpscalerKind.XeSS ? "UltraQualityPlus" : "Quality";
-                default: return "Off";
-            }
-        }
-
-        internal static string FgStateLabel(bool flowing, bool providerGenerating, int builtMultiplier, int baseFps, int presentedFps)
-        {
-            if (!flowing || !providerGenerating) return "paused";
-            if (baseFps > 0 && presentedFps >= Mathf.RoundToInt(baseFps * 1.25f) && presentedFps > baseFps + 2)
-                return builtMultiplier == 2 ? "2x" : builtMultiplier == 3 ? "3x" : builtMultiplier == 4 ? "4x" : "?";
-            return "armed";
         }
 
         private static string AaName(PostProcessLayer l)
