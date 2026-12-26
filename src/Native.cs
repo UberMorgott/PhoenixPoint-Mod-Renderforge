@@ -161,7 +161,8 @@ namespace Renderforge
         {
             if (Handle == IntPtr.Zero || Api() != 12) return "";
             float ci, ev, co, rw; Dlss_Timings(out ci, out ev, out co, out rw);
-            return "copyInMs=" + ci.ToString("F2") + " evalMs=" + ev.ToString("F2") + " copyOutMs=" + co.ToString("F2") + " ringWaitMs=" + rw.ToString("F2");
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            return "copyInMs=" + ci.ToString("F2", inv) + " evalMs=" + ev.ToString("F2", inv) + " copyOutMs=" + co.ToString("F2", inv) + " ringWaitMs=" + rw.ToString("F2", inv);
         }
 
         public const int FG_OK = 0, FG_ERR_NOT_D3D12 = 1, FG_ERR_NO_HOOK = 2, FG_ERR_NO_SWAPCHAIN = 3,

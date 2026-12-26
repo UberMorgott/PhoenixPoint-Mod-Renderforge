@@ -480,10 +480,10 @@ int __cdecl Dlss_PostOnlyReason(void) { return S.initCode == DLSS_OK_POST_ONLY ?
 void __cdecl Dlss_Timings(float* copyInMs, float* evalMs, float* copyOutMs, float* ringWaitMs)
 {
     const D3D12Ring* r = S.dev ? S.dev->Ring12() : NULL;
-    if (copyInMs)  *copyInMs  = r ? r->copyInMs  : 0;
-    if (evalMs)    *evalMs    = r ? r->evalMs    : 0;
-    if (copyOutMs) *copyOutMs = r ? r->copyOutMs : 0;
-    if (ringWaitMs) *ringWaitMs = r ? r->ringWaitMs : 0;
+    if (copyInMs)   *copyInMs   = r ? r->copyInMs.load()   : 0.0f;
+    if (evalMs)     *evalMs     = r ? r->evalMs.load()     : 0.0f;
+    if (copyOutMs)  *copyOutMs  = r ? r->copyOutMs.load()  : 0.0f;
+    if (ringWaitMs) *ringWaitMs = r ? r->ringWaitMs.load() : 0.0f;
 }
 
 const char* __cdecl Dlss_ResultString(int ngxResult)
