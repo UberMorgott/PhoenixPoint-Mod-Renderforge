@@ -16,6 +16,7 @@ extend-ignore-identifiers-re = ["(?i)\\blod"]
 
 [default.extend-identifiers]
 MirzaBeig = "MirzaBeig"   # vendor namespace of the game's FX pack (MirzaBeig.ParticleSystems.Rotator)
+Equipments = "Equipments" # game property TacticalActor.Equipments
 
 [default.extend-words]
 LOD = "LOD"

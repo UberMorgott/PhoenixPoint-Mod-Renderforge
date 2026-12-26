@@ -139,6 +139,8 @@ namespace Renderforge
         public AnisotropicMode Anisotropic = AnisotropicMode.Vanilla;
         [ConfigField("LOD detail", "0 = the graphics preset's own value. 1.0 … 4.0 keeps higher-detail models at distance (below the preset's value = less detail); costs GPU time and VRAM. Also in Options → Graphics.")]
         public float LodBias = 0f;             // 0 = vanilla (write the captured baseline back); otherwise clamped to 1..4
+        [ConfigField("Performance fixes", "Enables verified engine and UI performance optimizations (render, tactical and Geoscape hot paths). Applies live, no restart.")]
+        public bool PerformanceFixes = true;
 
         // field ID -> (RU label, RU description); English comes from the attribute above.
         private static readonly Dictionary<string, string[]> Ru = new Dictionary<string, string[]>
@@ -176,6 +178,7 @@ namespace Renderforge
             { nameof(ShadowResolution), new[] { "Разрешение теней", "«Как в игре» — значение выбранного пресета; «Очень высокое» увеличивает размер карты теней. Также в Настройки → Графика." } },
             { nameof(Anisotropic), new[] { "Анизотропная фильтрация", "«Как в игре» ничего не меняет; «16x» включает 16 выборок для всех текстур. Также в Настройки → Графика." } },
             { nameof(LodBias), new[] { "Детализация LOD", "0 = значение выбранного пресета. 1.0 … 4.0 — модели дольше остаются детальными вдали (ниже значения пресета — меньше деталей); расход GPU и видеопамяти растёт. Также в Настройки → Графика." } },
+            { nameof(PerformanceFixes), new[] { "Исправления производительности", "Включает проверенные оптимизации производительности движка и интерфейса (рендер, тактика и геоскейп). Применяется сразу, без перезапуска." } },
         };
 
         // ---- Language table: src\Localization\strings.csv, embedded as "Renderforge.strings.csv". Key = the English

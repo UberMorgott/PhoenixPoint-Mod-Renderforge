@@ -1,0 +1,46 @@
+using System.Text;
+
+namespace Renderforge
+{
+    internal static class PerfFixes
+    {
+        internal const int BitMapObstructions = 1 << 0;  // #1
+        internal const int BitObstructFader = 1 << 1;  // #2
+        internal const int BitUiTrackers = 1 << 2;  // #3
+        internal const int BitColorGrading = 1 << 3;  // #4
+        internal const int BitDynamicDecals = 1 << 4;  // #5
+        internal const int BitTacticalCursor = 1 << 5;  // #6
+        internal const int BitGeoSiteVisuals = 1 << 6;  // #7
+        internal const int BitTooltipsInventory = 1 << 7;  // #8
+        internal const int BitFracture = 1 << 8;  // #9
+        internal const int BitI2Unload = 1 << 9;  // #10
+        internal const int BitMistPaused = 1 << 10; // #11
+        internal const int BitFreeAimFov = 1 << 11; // #12a
+
+        // #11 off by default until GPU mist convergence is verified (protects IsInMist, saves, MP2 MistSync).
+        internal const int DefaultMask = ~BitMistPaused;
+
+        internal static bool Enabled = true;
+        internal static int Mask = DefaultMask;
+
+        internal static bool IsOn(int bit) => Enabled && (Mask & bit) != 0;
+
+        internal static void Reset()
+        {
+            PerfRender.Reset();
+            PerfTactical.Reset();
+            PerfUiGeo.Reset();
+        }
+
+        internal static string GetStats()
+        {
+            var sb = new StringBuilder(256);
+            sb.Append("perf=").Append(Enabled ? "on" : "off")
+              .Append(" mask=0x").Append(((uint)Mask).ToString("X"));
+            PerfRender.AppendStats(sb);
+            PerfTactical.AppendStats(sb);
+            PerfUiGeo.AppendStats(sb);
+            return sb.ToString();
+        }
+    }
+}

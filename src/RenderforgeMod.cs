@@ -7,6 +7,7 @@ using PhoenixPoint.Common.Core;
 using PhoenixPoint.Modding;
 using PhoenixPoint.Tactical.Levels;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Renderforge
 {
@@ -43,6 +44,11 @@ namespace Renderforge
             PostOnly = false;
             NormalizeConfig(Cfg);
             Diagnostics.Reset();
+            PerfFixes.Enabled = Cfg.PerformanceFixes;
+            PerfFixes.Mask = Diagnostics.PerfMask;
+            PerfFixes.Reset();
+            SceneManager.sceneUnloaded -= OnSceneUnloaded;
+            SceneManager.sceneUnloaded += OnSceneUnloaded;
             RendererSwitch.SelfTest();   // [Conditional("DEBUG")]: compiled out of Release
             DlssConfig.LoadStrings(s => Logger.LogInfo("Renderforge " + s));
             ApplyFrameRate();
@@ -284,6 +290,9 @@ namespace Renderforge
                 D3D12Fix.ClearCache();
                 QualityKnobs.Disable();   // vanilla aniso / LOD bias / shadow res / vignette back before the UsePreset patch goes
                 PixelPerfectUi.Apply(false);
+                SceneManager.sceneUnloaded -= OnSceneUnloaded;
+                PerfFixes.Enabled = false;
+                PerfFixes.Reset();
                 var harmony = (Harmony)HarmonyInstance;
                 if (harmony != null) harmony.UnpatchAll(harmony.Id);
                 patched = false;
@@ -299,6 +308,7 @@ namespace Renderforge
 
         public override void OnLevelStart(Level level)
         {
+            PerfFixes.Reset();
             GeoMarkerOverlay.ResetFailure();
             Overlay.RefreshFont();
             DlssDriver.Instance?.Resume();
@@ -312,12 +322,17 @@ namespace Renderforge
 
         /// <summary>Release before the level's camera goes away (also a passthrough generation kept alive by sharpen/LUT/grade);
         /// the next OnLevelStart lifts the suspension (Resume) and re-attaches.</summary>
-        public override void OnLevelEnd(Level level) { FlushConfig(); DlssDriver.Instance?.Suspend(); }   // flush: a debounced write must not straddle the level switch
+        public override void OnLevelEnd(Level level) { FlushConfig(); PerfFixes.Reset(); DlssDriver.Instance?.Suspend(); }   // flush: a debounced write must not straddle the level switch
+
+        private static void OnSceneUnloaded(Scene scene) => PerfFixes.Reset();
 
         public override void OnConfigChanged()
         {
             NormalizeConfig(Cfg);
             Logger.LogInfo("DLSS mode = " + Cfg.Mode + " view = " + Diagnostics.View + " upscaler = " + Cfg.Upscaler);
+            bool perfChanged = PerfFixes.Enabled != Cfg.PerformanceFixes;
+            PerfFixes.Enabled = Cfg.PerformanceFixes;
+            if (perfChanged) PerfFixes.Reset();
             PixelPerfectUi.Apply(Cfg.PixelPerfectUi);
             ApplyFrameRate();
             QualityKnobs.ApplyAll();
@@ -754,6 +769,28 @@ namespace Renderforge
         /// <summary>PPCLI diagnostic: {"member":"FrameStats","args":[true]} starts the base-frame sampler, [false] stops it and
         /// returns frames / fps / p50 / p99 / max frame time (ms) + the caps of that moment.</summary>
         public static string FrameStats(bool start) => Diagnostics.FrameStats(start) + (start ? "" : " | " + FgCaps());
+
+        /// <summary>PPCLI A/B lever: {"member":"SetPerformanceFixes","args":[false]} - toggles verified engine/UI perf patches live.</summary>
+        public static string SetPerformanceFixes(bool on)
+        {
+            var m = Instance;
+            if (m != null) m.Cfg.PerformanceFixes = on;
+            PerfFixes.Enabled = on;
+            PerfFixes.Reset();
+            return PerfFixes.GetStats();
+        }
+
+        /// <summary>PPCLI A/B lever: {"member":"SetPerfMask","args":[2]} - selects individual PerfFixes bits for attribution.</summary>
+        public static string SetPerfMask(int mask)
+        {
+            Diagnostics.PerfMask = mask;
+            PerfFixes.Mask = mask;
+            PerfFixes.Reset();
+            return PerfFixes.GetStats();
+        }
+
+        /// <summary>PPCLI diagnostic: {"member":"GetPerfStats"} - live PerfFixes toggle state, bitmask and hit counters.</summary>
+        public static string GetPerfStats() => PerfFixes.GetStats();
 
         /// <summary>PPCLI diagnostic: the live provider's latency-SDK statistics (Reflex / XeLL frame reports), "" = none.</summary>
         public static string FgLatency() => FrameGen.Live ? Native.Fg_Latency() : "fg not live";

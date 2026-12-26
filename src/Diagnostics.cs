@@ -37,6 +37,8 @@ namespace Renderforge
         internal static int DepthSource { get; set; }
         /// <summary>Report the jitter of the previous (1) or the next (-1) frame instead of this one's (frame-pairing A-B lever).</summary>
         internal static int JitterReportDelay { get; set; }
+        /// <summary>Per-fix bitmask for surgical A/B attribution of PerfFixes (default = PerfFixes.DefaultMask).</summary>
+        internal static int PerfMask { get; set; }
 
         // Frame-time sampler (PPCLI FrameStats): the driver's Update records Time.unscaledDeltaTime while Sampling.
         internal static bool Sampling;
@@ -92,6 +94,7 @@ namespace Renderforge
             JitterConstX = 0f;
             JitterConstY = 0f;
             ForceReset = false;
+            PerfMask = PerfFixes.DefaultMask;
         }
     }
 }
