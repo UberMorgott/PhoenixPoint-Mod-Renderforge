@@ -65,13 +65,20 @@ struct Chain
     int                   logged;       // 0 nothing, 1 first present, 2 first present result
     DXGI_FORMAT           backFmt;      // the app chain's back-buffer format = what the providers want the hud-less in
     FgTwins               twins;        // row-flipped hud-less / depth / mv copies the providers tag (FgTwins.h)
-    Chain() : prov(NULL), app(NULL), shadow(NULL), factory(NULL), xfence(NULL), xval(0), scFlags(0), child(NULL), logged(0), backFmt(DXGI_FORMAT_UNKNOWN) {}
+    Chain() { Zero(); }
+    void Zero()
+    {
+        prov = NULL; app = NULL; shadow = NULL; factory = NULL;
+        prep.Zero(); copy.Zero();
+        xfence = NULL; xval = 0; scFlags = 0; child = NULL; logged = 0; backFmt = DXGI_FORMAT_UNKNOWN;
+        twins.Zero();
+    }
 };
 
 struct Host
 {
     Chain                 c;
-    int                   state;        // kNone / kLive / kDetached, under g_lock
+    volatile LONG         state;        // kNone / kLive / kDetached, written under g_lock, lock-free readable
     char                  why[64];      // why it was detached
     int                   destroyTries; // failed Destroy() attempts on the detached chain
     ID3D12Device*         device;
@@ -79,9 +86,9 @@ struct Host
     unsigned              multiplier;
     long                  childHr;      // HRESULT of CreateSwapChainForHwnd on the child (last attempt)
     int                   enabled;
-    int                   lastError;
+    volatile LONG         lastError;
     const char*           reason;       // static text explaining the last Init failure, else NULL
-    long                  lastPresentHr;
+    volatile LONG         lastPresentHr;
     unsigned              outW, outH;
     unsigned              lastCaps;     // caps of the last provider Create tried, live or not
     FgFrame               slot;         // main thread writes, render thread copies; both under g_lock; resources retained
@@ -95,7 +102,7 @@ struct Host
     // Present untouched, and the child window is hidden so Unity's own chain shows through instead of a stale frame.
     int                   prepared;     // FgHostPrepare recorded AND submitted this frame's inputs since the last OnPresent
     int                   prepFails;    // failed prepares this chain, for the capped FgLog
-    long long             idle;         // consecutive presents skipped for lack of a prepared frame
+    volatile LONG64       idle;         // consecutive presents skipped for lack of a prepared frame
     int                   hidden;       // the child window is hidden because of idle
     FgFrame               ring[kFrameRing]; // main thread writes under g_lock; an entry travels as its event's data
     unsigned              ringIdx;
@@ -134,7 +141,7 @@ struct Host
     // of the last hooked Present / prepare event of this chain and how often it CHANGED (0 = one thread throughout);
     // hooked Presents during which Unity's next-frame-fence value moved (FenceWatch); served quiescent points whose
     // queue was no longer empty right behind the provider's SDK call (ServeQuiescent).
-    DWORD                 presentTid, prepareTid;
+    volatile LONG         presentTid, prepareTid;
     volatile LONG         nPresentTidSw, nPrepareTidSw, nFenceMoved, nQuiesceBusy;
     char                  status[1024];
 };
@@ -423,6 +430,14 @@ void TestVramPressure(ID3D12Device* dev)
 // False = a queue/fence call failed (device removed): the caller detaches without presenting.
 bool CopyBackBuffer(Chain& c, ID3D12Resource* src, ID3D12Resource* dst)
 {
+    // CopyResource requires identical dimensions and compatible format; mismatched sizes cause DXGI_ERROR_DEVICE_REMOVED.
+    D3D12_RESOURCE_DESC sd = src->GetDesc(), dd = dst->GetDesc();
+    if (sd.Width != dd.Width || sd.Height != dd.Height || sd.Format != dd.Format) {
+        FgLog("host: back-buffer mismatch src=%llux%u fmt=%u vs dst=%llux%u fmt=%u - detaching",
+              (unsigned long long)sd.Width, sd.Height, (unsigned)sd.Format,
+              (unsigned long long)dd.Width, dd.Height, (unsigned)dd.Format);
+        return false;
+    }
     ID3D12CommandQueue* q = c.prov->PresentQueue();
     if (!q || !c.xfence) q = H.queue;
     if (q != H.queue) {
@@ -467,9 +482,9 @@ bool CopyBackBuffer(Chain& c, ID3D12Resource* src, ID3D12Resource* dst)
 bool CapturePendingRetire();
 
 // Main thread, no lock held. GPU objects of a chain whose provider is already gone (or never came up).
-bool ReleaseGpu(Chain& c)
+bool ReleaseGpu(Chain& c, DWORD waitMs = 0)
 {
-    if ((!c.prep.WaitIdle(0) && !c.prep.Removed()) || (!c.copy.WaitIdle(0) && !c.copy.Removed())) return false;
+    if ((!c.prep.WaitIdle(waitMs) && !c.prep.Removed()) || (!c.copy.WaitIdle(waitMs) && !c.copy.Removed())) return false;
     CapturePendingRetire();     // a late capture list holds its own references on the twins: still in flight = it keeps them
     c.prep.Release();
     c.twins.Release();
@@ -486,21 +501,24 @@ bool ReleaseGpu(Chain& c)
 
 // Main thread, no lock held, chain detached. Where the host's shadow reference goes is the provider's SDK's rule
 // (IFgProvider::ProxyOutlivesDestroy): BEFORE the provider (XeSS-FG's xefgSwapChainDestroy refuses while any proxy
-// reference is outstanding; DLSS-G) or AFTER it, as the last reference of all (FSR: "release the final reference
-// last", frame-interpolation-swap-chain.md:262-268 - ReleaseGpu does it). Then the remaining GPU objects.
-// False = the provider refused and kept its handles: retried on the next pump.
-bool DestroyChain(Chain& c, const char* why, bool force)
+// reference is outstanding) or AFTER it, as the last reference of all (FSR and DLSS-G - ReleaseGpu drops it).
+// Then the remaining GPU objects. False = the provider refused and kept its handles: retried on the next pump.
+bool DestroyChain(Chain& c, const char* why, bool force, DWORD waitMs = 0)
 {
     ULONGLONG t0 = GetTickCount64();
     if (c.prov) c.prov->SetEnabled(false);
-    if ((!c.prep.WaitIdle(0) && !c.prep.Removed()) || (!c.copy.WaitIdle(0) && !c.copy.Removed())) return false;
+    if ((!c.prep.WaitIdle(waitMs) && !c.prep.Removed()) || (!c.copy.WaitIdle(waitMs) && !c.copy.Removed())) return false;
     if (!c.prov || !c.prov->ProxyOutlivesDestroy()) SafeRelease(c.shadow);
     if (c.prov) {
-        if (!c.prov->Destroy(force)) { FgLog("host: teardown (%s): provider refused Destroy (try %d)", why, H.destroyTries + 1); return false; }
+        if (!c.prov->Destroy(force)) {
+            if (H.destroyTries < 8 || (H.destroyTries + 1) % 32 == 0)
+                FgLog("host: teardown (%s): provider refused Destroy (try %d)", why, H.destroyTries + 1);
+            return false;
+        }
         c.prov = NULL;
     }
     ULONGLONG t1 = GetTickCount64();
-    if (!ReleaseGpu(c)) return false;
+    if (!ReleaseGpu(c, waitMs)) return false;
     FgLog("host: teardown (%s) tid %u: provider %llu ms, gpu %llu ms%s", why, (unsigned)GetCurrentThreadId(),
           (unsigned long long)(t1 - t0), (unsigned long long)(GetTickCount64() - t1), force ? " (forced)" : "");
     return true;
@@ -524,25 +542,39 @@ void Detach(const char* why, unsigned epoch = 0)
 }
 
 // Main thread. Destroys the detached chain once the render thread has left it (it leaves every frame; `waitMs`
-// bounds a hung one). Returns true when nothing is left detached (a live chain is not "left").
+// bounds a hung one, GPU idle waits, and provider Destroy retries during synchronous teardown).
+// Returns true when nothing is left detached.
 bool DestroyDetached(DWORD waitMs)
 {
-    {
-        Locked lk;
-        if (H.state != kDetached) return true;
-    }
-    ULONGLONG until = GetTickCount64() + waitMs;
+    const ULONGLONG until = waitMs ? GetTickCount64() + waitMs : 0;
     for (;;) {
-        { Locked lk; if (!H.pinned) break; }
-        if (GetTickCount64() >= until) { FgLog("host: teardown (%s): render thread still pinned after %lu ms - deferred", H.why, waitMs); return false; }
-        Sleep(1);
+        {
+            Locked lk;
+            if (H.state != kDetached) return true;
+            while (H.pinned) {
+                if (!waitMs) { FgLog("host: teardown (%s): render thread still pinned after 0 ms - deferred", H.why); return false; }
+                const ULONGLONG now = GetTickCount64();
+                if (now >= until) { FgLog("host: teardown (%s): render thread still pinned after %lu ms - deferred", H.why, waitMs); return false; }
+                SleepConditionVariableSRW(&g_unpinned, &g_lock, (DWORD)(until - now), 0);
+                if (H.state != kDetached) return true;
+            }
+        }
+        DWORD rem = 0;
+        if (waitMs) {
+            const ULONGLONG now = GetTickCount64();
+            rem = now < until ? (DWORD)(until - now) : 0;
+        }
+        bool force = false; // A retry count never proves that the vendor/GPU stopped using its handles.
+        if (DestroyChain(H.c, H.why, force, rem)) {
+            Locked lk;
+            H.c.Zero();
+            H.state = kNone;
+            return true;
+        }
+        ++H.destroyTries;
+        if (!waitMs || GetTickCount64() >= until) return false;
+        Sleep(10);
     }
-    bool force = false; // A retry count never proves that the vendor/GPU stopped using its handles.
-    if (!DestroyChain(H.c, H.why, force)) { ++H.destroyTries; return false; }
-    Locked lk;
-    H.c = Chain();
-    H.state = kNone;
-    return true;
 }
 
 // The prepare event runs on Unity's render thread; Present is issued by ANOTHER thread (Unity's D3D12 backend submits
@@ -594,15 +626,28 @@ bool Pin(bool forPrepare, unsigned epoch = 0, bool* stale = NULL)
     return true;
 }
 
-// The pinning thread. `tearWhy` != NULL = this thread found the chain dead: detach (the main thread destroys).
+// The pinning thread. `tearWhy` != NULL = this thread found the chain dead: hide child and mark detached BEFORE
+// releasing the pin so no waiter can re-enter the broken chain and a recreated chain can never be touched.
 void Unpin(const char* tearWhy)
 {
-    { Locked lk;
-      SafeRelease(H.cur.hudless); SafeRelease(H.cur.depth); SafeRelease(H.cur.mv);
-      H.pinned = 0;
+    if (tearWhy) FgWndShow(false);
+    ID3D12Resource *oh, *od, *om;
+    {
+        Locked lk;
+        if (tearWhy && H.state == kLive) {
+            H.state = kDetached;
+            H.enabled = 0;
+            H.destroyTries = 0;
+            strncpy_s(H.why, sizeof(H.why), tearWhy, _TRUNCATE);
+        }
+        oh = H.cur.hudless; od = H.cur.depth; om = H.cur.mv;
+        H.cur.hudless = NULL; H.cur.depth = NULL; H.cur.mv = NULL;
+        H.pinned = 0;
     }
     WakeAllConditionVariable(&g_unpinned);
-    if (tearWhy) Detach(tearWhy);
+    if (oh) oh->Release();
+    if (od) od->Release();
+    if (om) om->Release();
 }
 
 // Main thread: the chain to itself - no Prepare and no Present inside it - for a vendor call that must not overlap
@@ -738,9 +783,14 @@ bool CaptureWrite(ID3D12Resource* backBuffer)
         void* p = NULL;
         FILE* f = NULL;
         if (FAILED(it.buf->Map(0, NULL, &p)) || !p || _wfopen_s(&f, path, L"wb") || !f) { ok = false; if (p) it.buf->Unmap(0, NULL); break; }
-        for (UINT y = 0; y < it.rows; ++y) fwrite((const char*)p + it.fp.Offset + (UINT64)y * it.fp.Footprint.RowPitch, 1, (size_t)it.rowBytes, f);
-        fclose(f);
+        for (UINT y = 0; y < it.rows; ++y) {
+            if (fwrite((const char*)p + it.fp.Offset + (UINT64)y * it.fp.Footprint.RowPitch, 1, (size_t)it.rowBytes, f) != (size_t)it.rowBytes) {
+                ok = false; break;
+            }
+        }
+        if (fclose(f) != 0) ok = false;
         it.buf->Unmap(0, NULL);
+        if (!ok) break;
         FgCaptureNote("%s=%ux%u fmt %u rowBytes %llu", it.name, it.fp.Footprint.Width, it.fp.Footprint.Height, (unsigned)it.fp.Footprint.Format, (unsigned long long)it.rowBytes);
     }
     for (int i = 0; i < 4; ++i) SafeRelease(items[i].buf);
@@ -750,7 +800,10 @@ bool CaptureWrite(ID3D12Resource* backBuffer)
         _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\fgcap.txt", g_cap.dir);
         FILE* f = NULL;
         if (_wfopen_s(&f, path, L"wb") || !f) ok = false;
-        else { fwrite(g_cap.notes, 1, (size_t)g_cap.len, f); fclose(f); }
+        else {
+            if (g_cap.len > 0 && fwrite(g_cap.notes, 1, (size_t)g_cap.len, f) != (size_t)g_cap.len) ok = false;
+            if (fclose(f) != 0) ok = false;
+        }
     }
     return ok;
 }
@@ -869,8 +922,8 @@ int FgHostInit(int provider, unsigned multiplier, const wchar_t* dllDir)
     default:               p = MakeFgProviderNone();       break;
     }
 
-    H.device = g_unityD3D12->GetDevice();
-    H.queue  = g_unityD3D12->GetCommandQueue();
+    H.device = RfUnityD3D12Device();
+    H.queue  = RfUnityD3D12Queue();
     if (!H.device || !H.queue) { app->Release(); return FG_ERR_NOT_D3D12; }
 
     // From here on H.c is being built on the main thread in state kNone: the render thread never pins it.
@@ -907,15 +960,16 @@ int FgHostInit(int provider, unsigned multiplier, const wchar_t* dllDir)
     H.lastCaps = p->Caps();
     if (rc != FG_OK || !shadow) {
         ReleaseGpu(c);
-        H.lastError = rc;
+        InterlockedExchange(&H.lastError, rc);
         H.reason = rc == FG_ERR_UNSUPPORTED_MULTIPLIER ? "multiplier above what this provider supports on this GPU"
                  : rc == FG_ERR_NO_PROVIDER ? "vendor DLLs missing from the mod folder"
                  : rc == FG_ERR_PROVIDER_FAILED ? "vendor SDK init failed - see renderforge_fg.log" : NULL;
         return rc;
     }
     c.shadow = shadow;
-    c.prep.Attach(H.device);
-    c.copy.Attach(H.device);
+    // FG prep/copy ring timings are never read by Dlss_Timings: disable timestamps to skip 8 GPU queries + 2 DMA resolves/frame.
+    c.prep.Attach(H.device, false);
+    c.copy.Attach(H.device, false);
     // A provider with a presenting queue of its own cannot be driven without the handoff fence (CopyBackBuffer would
     // run the copy on Unity's queue, unordered against that provider's presents): the chain is published DEAD -
     // detached, never live - and the ordinary teardown path destroys it.
@@ -924,20 +978,20 @@ int FgHostInit(int provider, unsigned multiplier, const wchar_t* dllDir)
     if (noHandoff) {
         FgLog("host: CreateFence for the %s present-queue handoff failed (removed=0x%08X) - chain not started", p->Name(), (unsigned)H.device->GetDeviceRemovedReason());
         { Locked lk; c.prov = p; H.state = kDetached; H.enabled = 0; H.destroyTries = 0; strncpy_s(H.why, sizeof(H.why), "no handoff fence", _TRUNCATE); }
-        H.lastError = FG_ERR_NO_SWAPCHAIN;
+        InterlockedExchange(&H.lastError, FG_ERR_NO_SWAPCHAIN);
         DestroyDetached(0);
         return FG_ERR_NO_SWAPCHAIN;
     }
-    H.lastError = FG_OK;
+    InterlockedExchange(&H.lastError, FG_OK);
     H.reason = NULL;
-    H.lastPresentHr = 0;
-    H.prepared = 0; H.idle = 0; H.hidden = 0; H.prepFails = 0; H.havePaired = 0; H.haveSent = 0; H.twinsOk = 0;              // a fresh child starts shown (FgWnd WM_RF_CREATE)
+    InterlockedExchange(&H.lastPresentHr, 0);
+    H.prepared = 0; InterlockedExchange64(&H.idle, 0); H.hidden = 0; H.prepFails = 0; H.havePaired = 0; H.haveSent = 0; H.twinsOk = 0; // a fresh child starts shown (FgWnd WM_RF_CREATE)
     H.paceId = 0; H.simId = 0; H.fed = 0; H.maxWaitMs = 0;
     H.nPrepare = H.nPrepared = H.nPresent = H.nIdle = H.nWaited = H.nDup = H.nStall = 0;
     H.hudless = -1;
     H.presentStalled = 0; H.tidLogged = 0;
     H.provWant = -1; H.provOn = -1; H.quiesceSkip = 0; H.nQuiesce = H.nQuiesceFail = 0;
-    H.nStale = 0; H.presentTid = H.prepareTid = 0; H.nPresentTidSw = H.nPrepareTidSw = H.nFenceMoved = H.nQuiesceBusy = 0;
+    H.nStale = 0; InterlockedExchange(&H.presentTid, 0); InterlockedExchange(&H.prepareTid, 0); H.nPresentTidSw = H.nPrepareTidSw = H.nFenceMoved = H.nQuiesceBusy = 0;
     PublishChain(p, s.epoch);
     char vram[160];
     VramLine(H.device, vram, sizeof(vram));
@@ -1037,7 +1091,8 @@ static void ServeQuiescent(Chain& c)
         const bool calm1 = c.copy.SignalDone();
         const UINT64 next1 = unity ? unity->GetNextFrameFenceValue() : 0;
         if (calm0 && !calm1) InterlockedIncrement(&H.nQuiesceBusy);
-        ID3D12Fence* ff = unity ? unity->GetFrameFence() : NULL;
+        ID3D12Fence* ff = RfUnityD3D12FrameFence();
+        if (!ff && unity) ff = unity->GetFrameFence();
         const LONG n = InterlockedIncrement(&H.nQuiesce);
         FgLog("host: quiescent point #%ld served: Unity's queue drained in %llu ms (own fence %llu; Unity frame fence done %llu, next %llu -> %llu; queue empty before the call %d, behind it %d%s) tid=%u", n,
               (unsigned long long)(t1 - t0), (unsigned long long)c.copy.fenceVal,
@@ -1052,9 +1107,9 @@ static void ServeQuiescent(Chain& c)
               (unsigned long long)(GetTickCount64() - t0), why, (int)kQuiesceRetry);
 }
 
-unsigned FgHostPreparedCount(void) { return (unsigned)H.nPrepared; }
+unsigned FgHostPreparedCount(void) { return (unsigned)InterlockedCompareExchange(&H.nPrepared, 0, 0); }
 void FgNoteHudless(bool tagged) { InterlockedExchange(&H.hudless, tagged ? 1 : 0); }
-int FgHostHudless(void) { return (int)H.hudless; }
+int FgHostHudless(void) { return (int)InterlockedCompareExchange(&H.hudless, 0, 0); }
 void FgHostTestFailPrepare(int on) { InterlockedExchange(&g_testFailPrepare, on ? 1 : 0); }
 
 bool FgTestSdkFail(const char* what)
@@ -1226,7 +1281,8 @@ void FgHostPrepare(const FgFrame* ev)
     }
     H.lastEvPace = evPace;
     const DWORD tid = GetCurrentThreadId();
-    if (tid != H.prepareTid) { if (H.prepareTid) InterlockedIncrement(&H.nPrepareTidSw); H.prepareTid = tid; }
+    const DWORD prevPrepTid = (DWORD)InterlockedCompareExchange(&H.prepareTid, 0, 0);
+    if (tid != prevPrepTid) { if (prevPrepTid) InterlockedIncrement(&H.nPrepareTidSw); InterlockedExchange(&H.prepareTid, (LONG)tid); }
     if (!(H.tidLogged & 1)) { H.tidLogged |= 1; FgLog("host: first prepare tid=%u", (unsigned)tid); }
     // A new frame supersedes whatever is still unpresented: an earlier success nobody presented, or a token a skipped
     // Present (GetBuffer/copy failed) left behind. Reset BEFORE the input checks, so a frame with a missing input or a
@@ -1406,11 +1462,13 @@ static thread_local unsigned t_presentEpoch;
 
 int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
 {
-    FenceWatch watch;
+    if (InterlockedCompareExchange(&H.state, 0, 0) != kLive) return FG_PRESENT_FORWARD;
     TestPresentDelay();
     if (!Pin(false)) return FG_PRESENT_FORWARD;
+    FenceWatch watch;
     const DWORD tid = GetCurrentThreadId();
-    if (tid != H.presentTid) { if (H.presentTid) InterlockedIncrement(&H.nPresentTidSw); H.presentTid = tid; }
+    const DWORD prevPresTid = (DWORD)InterlockedCompareExchange(&H.presentTid, 0, 0);
+    if (tid != prevPresTid) { if (prevPresTid) InterlockedIncrement(&H.nPresentTidSw); InterlockedExchange(&H.presentTid, (LONG)tid); }
     if (!(H.tidLogged & 2)) { H.tidLogged |= 2; FgLog("host: first hooked present tid=%u", (unsigned)tid); }
     Chain& c = H.c;
     if (app != (IDXGISwapChain*)c.app || !c.shadow) { Unpin(NULL); return FG_PRESENT_FORWARD; }
@@ -1429,9 +1487,10 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
     InterlockedIncrement(&H.nPresent);
     if (!H.prepared) {
         InterlockedIncrement(&H.nIdle);
-        if (++H.idle == 1) { H.hidden = 1; FgWndShow(false); FgLog("host: idle: no prepared frame - child hidden, provider untouched, Unity presents on its own"); }
+        const LONG64 idleNow = InterlockedIncrement64(&H.idle);
+        if (idleNow == 1) { H.hidden = 1; FgWndShow(false); FgLog("host: idle: no prepared frame - child hidden, provider untouched, Unity presents on its own"); }
         // A real idle stretch (a menu, a loading screen), not one skipped frame: tell the provider (DLSS-G goes eOff).
-        if (H.idle == kIdleNotify) c.prov->Idle();
+        if (idleNow == kIdleNotify) c.prov->Idle();
         // A latency SDK that opened the present of skipped frames gets their end right after the forwarded Present:
         // the pin stays with this thread until FgHostAfterForwardedPresent.
         if (c.prov->UnpreparedPresent()) return FG_PRESENT_HELD;
@@ -1439,8 +1498,8 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
         return FG_PRESENT_FORWARD;
     }
     H.prepared = 0;
-    if (H.hidden) { H.hidden = 0; FgWndShow(true); FgLog("host: frames resumed after %lld idle presents - child shown", H.idle); }
-    H.idle = 0;
+    const LONG64 wasIdle = InterlockedExchange64(&H.idle, 0);
+    if (H.hidden) { H.hidden = 0; FgWndShow(true); FgLog("host: frames resumed after %lld idle presents - child shown", (long long)wasIdle); }
 
     // Only the present flags the shadow chain opted into: tearing iff created with ALLOW_TEARING (and
     // Unity asked for it this frame); never TEST / DO_NOT_SEQUENCE / RESTART, which belong to Unity's chain.
@@ -1448,7 +1507,12 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
     if (pf && syncInterval) pf = 0;                    // tearing needs sync interval 0
 
     ID3D12Resource* src = NULL;
-    if (FAILED(c.app->GetBuffer(c.app->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&src)) || !src) { Unpin(NULL); return FG_PRESENT_FORWARD; }
+    if (FAILED(c.app->GetBuffer(c.app->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&src)) || !src) {
+        H.hidden = 1;
+        InterlockedExchange(&H.lastError, FG_ERR_NO_SWAPCHAIN);
+        Unpin("app GetBuffer failed");
+        return FG_PRESENT_FORWARD;
+    }
 
     // Constants noted by a Prepare of THIS chain only: the notes of a chain that was rebuilt since describe frames
     // this Present does not carry.
@@ -1461,7 +1525,9 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
     ID3D12Resource* dst = NULL;
     if (FAILED(c.shadow->GetBuffer(c.shadow->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&dst)) || !dst) {
         src->Release();
-        Unpin(NULL);
+        H.hidden = 1;
+        InterlockedExchange(&H.lastError, FG_ERR_NO_SWAPCHAIN);
+        Unpin("shadow GetBuffer failed");
         return FG_PRESENT_FORWARD;
     }
     if (!c.logged) {
@@ -1473,14 +1539,14 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
     bool copied = CopyBackBuffer(c, src, dst);
     src->Release(); dst->Release();
     // A queue/fence failure is the device going away: detach without presenting, the hook forwards Unity's frame.
-    if (!copied) { H.lastError = FG_ERR_NO_SWAPCHAIN; Unpin("back-buffer copy failed"); return FG_PRESENT_FORWARD; }
+    if (!copied) { InterlockedExchange(&H.lastError, FG_ERR_NO_SWAPCHAIN); Unpin("back-buffer copy failed"); return FG_PRESENT_FORWARD; }
     // A provider presenting on its own queue (DLSS-G) reads the back buffer we just wrote on ITS queues right after
     // Present, and nothing fences that read against our copy (measured with the debug layer on, DLSS-G 2x/3x/4x:
     // ~35-48/s id=1047 "fake-swapchain-buffer still referenced by cmdQ.dlssg / cmdQ.game" without this wait, 0 with
     // it, fps unchanged). So the copy retires on the CPU before Present - the same one-frame-in-flight cadence Reflex
     // low-latency imposes anyway. ponytail: a GPU-side handoff would need DLSS-G's own fence, which it does not expose.
     if (c.prov->PresentQueue() && c.copy.fence && c.copy.WaitOn(c.copy.fence, c.copy.fenceVal) != WAIT_OBJECT_0) {
-        H.lastError = FG_ERR_NO_SWAPCHAIN;
+        InterlockedExchange(&H.lastError, FG_ERR_NO_SWAPCHAIN);
         Unpin("copy fence wait failed");
         return FG_PRESENT_FORWARD;
     }
@@ -1491,11 +1557,13 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
     LONG presentNo;
     {
         IUnityGraphicsD3D12v5* unity = g_unityD3D12;
+        ID3D12Fence* ff = RfUnityD3D12FrameFence();
+        if (!ff && unity) ff = unity->GetFrameFence();
         AcquireSRWLockExclusive(&g_wdLock);
         presentNo = ++g_wd.no;
         g_wd.dev = H.device; g_wd.queue = H.queue;
         g_wd.copyFence = c.copy.fence; g_wd.copyVal = c.copy.fenceVal;
-        g_wd.unityFence = unity ? unity->GetFrameFence() : NULL;
+        g_wd.unityFence = ff;
         g_wd.unityNext = unity ? unity->GetNextFrameFenceValue() : 0;
         strncpy_s(g_wd.prov, sizeof(g_wd.prov), c.prov->Name(), _TRUNCATE);
         g_wd.epoch = H.epoch; g_wd.chainPresent = (long)H.nPresent; g_wd.tid = GetCurrentThreadId();
@@ -1516,7 +1584,7 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
     // Present is in flight - so it can never be read by a later Present as "returned after 0 ms".
     if (flagged == presentNo)
         FgLog("host: WATCHDOG shadow Present #%ld returned 0x%08X after %llu ms", (long)presentNo, (unsigned)hr, (unsigned long long)(GetTickCount64() - presentT0));
-    H.lastPresentHr = (long)hr;
+    InterlockedExchange(&H.lastPresentHr, (LONG)hr);
     c.prov->AfterPresent(hr);
     if (c.logged == 1) {
         c.logged = 2;
@@ -1526,7 +1594,7 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
     if (FAILED(hr) || hr == DXGI_STATUS_OCCLUDED) {
         char why[64];
         _snprintf_s(why, sizeof(why), _TRUNCATE, "shadow Present 0x%08X", (unsigned)hr);
-        H.lastError = FG_ERR_NO_SWAPCHAIN;
+        InterlockedExchange(&H.lastError, FG_ERR_NO_SWAPCHAIN);
         Unpin(why);                                    // detached; the hook presents Unity's frame as usual
         return FG_PRESENT_FORWARD;
     }
@@ -1545,7 +1613,7 @@ void FgHostAfterUnityPresent(HRESULT hr)
     if (FAILED(hr) || hr == DXGI_STATUS_OCCLUDED) {
         char why[64];
         _snprintf_s(why, sizeof(why), _TRUNCATE, "unity Present 0x%08X", (unsigned)hr);
-        H.lastError = FG_ERR_NO_SWAPCHAIN;
+        InterlockedExchange(&H.lastError, FG_ERR_NO_SWAPCHAIN);
         Detach(why, t_presentEpoch);                   // that chain only: one built since is not detached for it
     }
 }
@@ -1569,28 +1637,36 @@ void FgHostTearDown(const char* why) { Detach(why); }
 
 int FgHostPump(void)
 {
+    if (InterlockedCompareExchange(&H.state, 0, 0) == kNone && H.provWant < 0) return 1;
+    bool detachedNow = false;
     {
         Locked lk;
         // The hook forgot / rediscovered the app chain (WM_NCDESTROY): a chain built on the old one is dead.
-        if (H.state == kLive && !FgAppIs((IDXGISwapChain*)H.c.app)) { H.state = kDetached; H.enabled = 0; H.destroyTries = 0; strncpy_s(H.why, sizeof(H.why), "app chain changed", _TRUNCATE); }
+        if (H.state == kLive && !FgAppIs((IDXGISwapChain*)H.c.app)) {
+            H.state = kDetached; H.enabled = 0; H.destroyTries = 0;
+            strncpy_s(H.why, sizeof(H.why), "app chain changed", _TRUNCATE);
+            detachedNow = true;
+        }
     }
-    WakeAllConditionVariable(&g_unpinned);             // a Pin waiting on a chain that just went away gives up at once
+    if (detachedNow) WakeAllConditionVariable(&g_unpinned);  // a Pin waiting on a chain that just went away gives up at once
     ApplyEnabled(0);                                   // a provider switch that found a thread inside the chain: try again, no wait
     return DestroyDetached(0) ? 1 : 0;
 }
 
-int FgHostShutdown(void)
+int FgHostShutdownSync(DWORD waitMs)
 {
     Detach("shutdown");
-    int ok = DestroyDetached(0) ? 1 : 0;
+    int ok = DestroyDetached(waitMs) ? 1 : 0;
     Locked lk;
     H.enabled = 0;
     if (ok) ReleaseSlotLocked();
     return ok;
 }
 
+int FgHostShutdown(void) { return FgHostShutdownSync(0); }
+
 int FgHostRetired(void) { Locked lk; return H.state == kNone && !H.pinned ? 1 : 0; }
-int FgHostAlive(void) { Locked lk; return H.state == kLive ? 1 : 0; }
+int FgHostAlive(void) { return InterlockedCompareExchange(&H.state, 0, 0) == kLive ? 1 : 0; }
 unsigned FgHostCaps(void) { Locked lk; return H.state == kLive ? H.c.prov->Caps() : H.lastCaps; }
 int FgHostProvider(void) { Locked lk; return H.state == kLive ? H.c.prov->Id() : FG_PROVIDER_NONE; }
 const char* FgHostReason(void) { return H.reason ? H.reason : ""; }
@@ -1601,26 +1677,41 @@ const char* FgHostStatus(void)
     HWND game = w->parent;
     const char* focus = !w->focus ? "none" : w->focus == game ? "game" : w->focus == w->child ? "child" : "other";
     unsigned long long frameId;
-    const char* prov; int state; void* shadow; void* child; unsigned scFlags; unsigned caps;
+    const char* prov; LONG state; void* shadow; void* child; unsigned scFlags; unsigned caps;
+    int enabled, lastError, provWant; long lastPresentHr; long long idle; unsigned maxWaitMs, epoch; DWORD presentTid, prepareTid;
     {
         Locked lk;
         frameId = H.slot.frameId;
-        prov = H.state == kLive ? H.c.prov->Name() : H.state == kDetached ? "detached" : "-";
         state = H.state;
+        prov = state == kLive ? H.c.prov->Name() : state == kDetached ? "detached" : "-";
         shadow = H.c.shadow; child = H.c.child; scFlags = H.c.scFlags;
-        caps = H.state == kLive ? H.c.prov->Caps() : H.lastCaps;
+        caps = state == kLive ? H.c.prov->Caps() : H.lastCaps;
+        enabled = H.enabled;
+        lastError = (int)InterlockedCompareExchange(&H.lastError, 0, 0);
+        lastPresentHr = (long)InterlockedCompareExchange(&H.lastPresentHr, 0, 0);
+        idle = state == kLive ? (long long)InterlockedCompareExchange64(&H.idle, 0, 0) : 0LL;
+        maxWaitMs = H.maxWaitMs; provWant = H.provWant;
+        epoch = H.epoch;
+        presentTid = (DWORD)InterlockedCompareExchange(&H.presentTid, 0, 0);
+        prepareTid = (DWORD)InterlockedCompareExchange(&H.prepareTid, 0, 0);
     }
     _snprintf_s(H.status, sizeof(H.status), _TRUNCATE,
         "provider=%s enabled=%d multiplier=%u chain=%s child=%p childHr=0x%08X hit=%d focus=%s fg=%d shadow=%p out=%ux%u flags=0x%X caps=0x%X lastError=%d presentHr=0x%08X presented=%lld fps=%d frameId=%llu idle=%lld prepare=%ld/%ld presents=%ld idled=%ld waited=%ld maxWaitMs=%u stalls=%ld dup=%ld quiesce=%ld/%ld pendingEnable=%d epoch=%u stale=%ld presentTid=%lu/%ld prepareTid=%lu/%ld fenceMoved=%ld quiesceBusy=%ld%s%s",
-        prov, H.enabled, H.multiplier,
+        prov, enabled, H.multiplier,
         state == kNone ? "-" : "child", child, (unsigned)H.childHr, w->hit, focus,
         w->foreground == game ? 1 : 0,
         shadow, H.outW, H.outH, scFlags,
-        caps, H.lastError, (unsigned)H.lastPresentHr, FgPresentCount(), FgPresentedFps(),
-        frameId, state == kLive ? H.idle : 0LL, (long)H.nPrepared, (long)H.nPrepare, (long)H.nPresent, (long)H.nIdle, (long)H.nWaited,
-        H.maxWaitMs, (long)H.nStall, (long)H.nDup, (long)H.nQuiesce, (long)H.nQuiesceFail, H.provWant,
-        H.epoch, (long)H.nStale, (unsigned long)H.presentTid, (long)H.nPresentTidSw, (unsigned long)H.prepareTid, (long)H.nPrepareTidSw,
-        (long)H.nFenceMoved, (long)H.nQuiesceBusy,
+        caps, lastError, (unsigned)lastPresentHr, FgPresentCount(), FgPresentedFps(),
+        frameId, idle,
+        (long)InterlockedCompareExchange(&H.nPrepared, 0, 0), (long)InterlockedCompareExchange(&H.nPrepare, 0, 0),
+        (long)InterlockedCompareExchange(&H.nPresent, 0, 0), (long)InterlockedCompareExchange(&H.nIdle, 0, 0),
+        (long)InterlockedCompareExchange(&H.nWaited, 0, 0), maxWaitMs,
+        (long)InterlockedCompareExchange(&H.nStall, 0, 0), (long)InterlockedCompareExchange(&H.nDup, 0, 0),
+        (long)InterlockedCompareExchange(&H.nQuiesce, 0, 0), (long)InterlockedCompareExchange(&H.nQuiesceFail, 0, 0),
+        provWant, epoch, (long)InterlockedCompareExchange(&H.nStale, 0, 0),
+        (unsigned long)presentTid, (long)InterlockedCompareExchange(&H.nPresentTidSw, 0, 0),
+        (unsigned long)prepareTid, (long)InterlockedCompareExchange(&H.nPrepareTidSw, 0, 0),
+        (long)InterlockedCompareExchange(&H.nFenceMoved, 0, 0), (long)InterlockedCompareExchange(&H.nQuiesceBusy, 0, 0),
         H.reason ? " reason=" : "", H.reason ? H.reason : "");
     return H.status;
 }

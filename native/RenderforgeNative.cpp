@@ -26,20 +26,59 @@ static IUnityInterfaces* g_unityIfaces = NULL;
 static IUnityGraphics* g_unityGfx = NULL;
 static int g_unityLoaded = 0;
 
+// Cached Unity D3D12 objects, published atomically on the render thread (and in Dlss_TestSetUnityD3D12 for probes)
+// so main-thread callers (Fg_Init, FgHostInit, WaitSlot) never invoke IUnityGraphicsD3D12v5 off the render thread.
+static ID3D12Device* volatile g_unityDevice = NULL;
+static ID3D12CommandQueue* volatile g_unityQueue = NULL;
+static ID3D12Fence* volatile g_unityFrameFence = NULL;
+
+static void CacheUnityD3D12(IUnityGraphicsD3D12v5* u)
+{
+    ID3D12Device* dev = u ? u->GetDevice() : NULL;
+    ID3D12CommandQueue* q = u ? u->GetCommandQueue() : NULL;
+    ID3D12Fence* f = u ? u->GetFrameFence() : NULL;
+    InterlockedExchangePointer((PVOID volatile*)&g_unityDevice, dev);
+    InterlockedExchangePointer((PVOID volatile*)&g_unityQueue, q);
+    InterlockedExchangePointer((PVOID volatile*)&g_unityFrameFence, f);
+}
+
+ID3D12Device* RfUnityD3D12Device()
+{
+    return (ID3D12Device*)InterlockedCompareExchangePointer((PVOID volatile*)&g_unityDevice, NULL, NULL);
+}
+
+ID3D12CommandQueue* RfUnityD3D12Queue()
+{
+    return (ID3D12CommandQueue*)InterlockedCompareExchangePointer((PVOID volatile*)&g_unityQueue, NULL, NULL);
+}
+
+ID3D12Fence* RfUnityD3D12FrameFence()
+{
+    return (ID3D12Fence*)InterlockedCompareExchangePointer((PVOID volatile*)&g_unityFrameFence, NULL, NULL);
+}
+
 static bool ShutdownBackend(void);
+static bool ShutdownBackendSync(DWORD waitMs);
+static volatile LONG g_devStale = 0;   // 1 = device shutdown timed out with a retained old backend; never reuse it
 
 static void UNITY_INTERFACE_API OnGraphicsDeviceEvent(UnityGfxDeviceEventType eventType)
 {
     if (eventType == kUnityGfxDeviceEventInitialize) {
-        if (g_unityIfaces && g_unityGfx && g_unityGfx->GetRenderer() == kUnityGfxRendererD3D12)
+        if (g_unityIfaces && g_unityGfx && g_unityGfx->GetRenderer() == kUnityGfxRendererD3D12) {
             g_unityD3D12 = g_unityIfaces->Get<IUnityGraphicsD3D12v5>();
+            CacheUnityD3D12(g_unityD3D12);
+        }
     } else if (eventType == kUnityGfxDeviceEventShutdown) {
         // Unity's render thread, no frame in flight: everything bound to the retiring device (FG chain, upscaler
         // backend) goes BEFORE the interface is dropped, otherwise a later Init/Shutdown would touch a dead device.
         // The one place a vendor Destroy runs off the main thread - the hook cannot be active here.
-        FgHostShutdown();
+        const ULONGLONG until = GetTickCount64() + 2000;
+        FgHostShutdownSync(2000);
         FgHostWatchdogStop();                          // it probes this device's queue: joined before the device goes (restarted by the next chain)
-        ShutdownBackend();
+        FgHookResetDevice();                           // drop old device/swapchain latch so FG recovers if Unity recreates the device
+        const ULONGLONG now = GetTickCount64();
+        ShutdownBackendSync(now < until ? (DWORD)(until - now) : 0);
+        CacheUnityD3D12(NULL);
         g_unityD3D12 = NULL;
     }
 }
@@ -55,7 +94,7 @@ void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API UnityPluginLoad(IUnityInterfaces
     OnGraphicsDeviceEvent(kUnityGfxDeviceEventInitialize);
     // A non-NULL device here means Unity created it before we were loaded: EarlyEnable must NOT enable the debug
     // layer (that removes the live device) and the layer can only come from Unity's own -force-d3d12-debug switch.
-    ID3D12Device* existing = g_unityD3D12 ? g_unityD3D12->GetDevice() : NULL;
+    ID3D12Device* existing = RfUnityD3D12Device();
     RfDbg::EarlyEnable(existing);
     RfDbg::Log("UnityPluginLoad: renderer=%d unityD3D12=%p device=%p",
                g_unityGfx ? (int)g_unityGfx->GetRenderer() : -1, (void*)g_unityD3D12, (void*)existing);
@@ -67,13 +106,15 @@ void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API UnityPluginLoad(IUnityInterfaces
 // only then does Unity stop telling us about the device.
 void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API UnityPluginUnload(void)
 {
-    FgHostShutdown();
+    const ULONGLONG until = GetTickCount64() + 2000;
+    FgHostShutdownSync(2000);
     FgHostWatchdogStop();
+    const ULONGLONG now = GetTickCount64();
+    ShutdownBackendSync(now < until ? (DWORD)(until - now) : 0);
     FgHookRemove();
     FgWndUnload();
-    ShutdownBackend();
     if (g_unityGfx) g_unityGfx->UnregisterDeviceEventCallback(OnGraphicsDeviceEvent);
-    g_unityGfx = NULL; g_unityIfaces = NULL; g_unityD3D12 = NULL; g_unityLoaded = 0;
+    g_unityGfx = NULL; g_unityIfaces = NULL; CacheUnityD3D12(NULL); g_unityD3D12 = NULL; g_unityLoaded = 0;
 }
 
 // Render-thread acknowledgement: 0 queued, -1 retained/pending, 1 fully retired.
@@ -108,7 +149,27 @@ static bool ShutdownBackend(void)
     S.lastSlot = NULL;
     S.initCode = DLSS_ERR_NO_DEVICE;
     S.providerCode = 0;
+    InterlockedExchange(&g_devStale, 0);
     return true;
+}
+
+static bool ShutdownBackendSync(DWORD waitMs)
+{
+    const ULONGLONG until = waitMs ? GetTickCount64() + waitMs : 0;
+    for (;;) {
+        if (!FgHostRetired()) {
+            const ULONGLONG now = GetTickCount64();
+            const DWORD rem = waitMs && now < until ? (DWORD)(until - now) : 0;
+            FgHostShutdownSync(rem);
+        }
+        if (ShutdownBackend()) return true;
+        if (!waitMs || GetTickCount64() >= until) {
+            InterlockedExchange(&g_devStale, 1);
+            S.initCode = DLSS_ERR_INIT_FAILED;
+            return false;
+        }
+        Sleep(5);
+    }
 }
 
 NVSDK_NGX_PerfQuality_Value ToNgxQuality(int q)
@@ -158,6 +219,9 @@ void SetPresetHints(NVSDK_NGX_Parameter* params, unsigned preset)
 
 int __cdecl Dlss_Init(void* anyNativeResource, const wchar_t* dllDir, const wchar_t* logDir)
 {
+    if (InterlockedCompareExchange(&g_devStale, 0, 0)) {
+        if (!ShutdownBackendSync(0)) return S.initCode = DLSS_ERR_INIT_FAILED;
+    }
     if (S.dev && (S.initCode == DLSS_OK || S.initCode == DLSS_OK_POST_ONLY)) return S.initCode;
     if (!anyNativeResource) return S.initCode = DLSS_ERR_NO_DEVICE;
 
@@ -191,7 +255,7 @@ int __cdecl Dlss_GetOptimal(unsigned outW, unsigned outH, int quality,
                             unsigned* renderW, unsigned* renderH,
                             unsigned* minW, unsigned* minH, unsigned* maxW, unsigned* maxH)
 {
-    if (!S.dev) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (!S.dev || InterlockedCompareExchange(&g_devStale, 0, 0)) return NVSDK_NGX_Result_FAIL_NotInitialized;
     return S.dev->GetOptimal(outW, outH, quality, renderW, renderH, minW, minH, maxW, maxH);
 }
 
@@ -303,12 +367,21 @@ void __cdecl Dlss_SetGrade(void* slot, float black, float white, float contrast,
 
 static void __stdcall OnRenderEventAndData(int eventId, void* data)
 {
+    if (g_unityD3D12 && (!RfUnityD3D12Device() || !RfUnityD3D12Queue() || !RfUnityD3D12FrameFence()))
+        CacheUnityD3D12(g_unityD3D12);
     if (!S.dev)
     {
         if (eventId == DLSS_EV_RELEASE) InterlockedExchange(&g_releaseResult, FgHostRetired() ? 1 : -1);
         return;
     }
+    // Always honour DLSS_EV_RELEASE even under RENDERFORGE_D3D12_NOEVENTS=1 so DlssDriver.TryRetire never hangs.
+    if (eventId == DLSS_EV_RELEASE) {
+        S.havePaired = 0;
+        InterlockedExchange(&g_releaseResult, FgHostRetired() && S.dev->ReleaseFeature() ? 1 : -1);
+        return;
+    }
     if (RfDbg::NoEvents()) return;   // RENDERFORGE_D3D12_NOEVENTS=1: managed side runs, no GPU work of ours
+    if (InterlockedCompareExchange(&g_devStale, 0, 0)) return;
     switch (eventId) {
     case DLSS_EV_CREATE:
         S.havePaired = 0;
@@ -322,10 +395,6 @@ static void __stdcall OnRenderEventAndData(int eventId, void* data)
         else S.dev->Evaluate(*p, p->passthrough != 0);
         break;
     }
-    case DLSS_EV_RELEASE:
-        S.havePaired = 0;
-        InterlockedExchange(&g_releaseResult, FgHostRetired() && S.dev->ReleaseFeature() ? 1 : -1);
-        break;
     case DLSS_EV_FG_PREPARE:
         FgHostPrepare((const FgFrame*)data);   // data = the block Fg_SetFrame returned for THIS frame (NULL: the latest)
         break;
@@ -341,12 +410,18 @@ void* __cdecl Dlss_GetRenderEventAndDataFunc(void) { return (void*)&OnRenderEven
 
 int __cdecl Dlss_Passthrough(int on) { int prev = S.passthrough; S.passthrough = on ? 1 : 0; return prev; }
 int __cdecl Dlss_LastError(void)     { return S.dev ? S.dev->lastError : 0; }
-int __cdecl Dlss_Sharpener(void)     { return S.dev ? (S.dev->sharpenDead ? DLSS_SHARPEN_FAILED : S.dev->sharpener) : DLSS_SHARPEN_NONE; }
+int __cdecl Dlss_Sharpener(void)     { return S.dev ? (S.dev->sharpenDead ? DLSS_SHARPEN_FAILED : S.dev->sharpener.load()) : DLSS_SHARPEN_NONE; }
 int __cdecl Dlss_Api(void)           { return S.dev ? S.dev->Api() : 0; }
 int __cdecl Dlss_UnityIface(void)    { return (g_unityLoaded ? 1 : 0) | (g_unityD3D12 ? 2 : 0); }
 
 // Probe-only hook: honoured only while no real UnityPluginLoad has happened, so inside the game it is a no-op.
-void __cdecl Dlss_TestSetUnityD3D12(void* iface) { if (!g_unityLoaded) g_unityD3D12 = (IUnityGraphicsD3D12v5*)iface; }
+void __cdecl Dlss_TestSetUnityD3D12(void* iface)
+{
+    if (!g_unityLoaded) {
+        g_unityD3D12 = (IUnityGraphicsD3D12v5*)iface;
+        CacheUnityD3D12(g_unityD3D12);
+    }
+}
 
 void __cdecl Dlss_SetProvider(int provider)
 {
@@ -440,9 +515,11 @@ const char* __cdecl Fg_Latency(void) { return FgHostLatency(); }
 
 int __cdecl Fg_Init(int provider, unsigned multiplier, const wchar_t* dllDir)
 {
-    if (!S.dev || S.dev->Api() != 12 || !g_unityD3D12) return FG_ERR_NOT_D3D12;
+    if (!S.dev || InterlockedCompareExchange(&g_devStale, 0, 0) || S.dev->Api() != 12 || !g_unityD3D12) return FG_ERR_NOT_D3D12;
+    ID3D12CommandQueue* q = RfUnityD3D12Queue();
+    if (!q) return FG_ERR_NO_HOOK;
     FgLogInit(dllDir);
-    if (!FgHookInstall(g_unityD3D12->GetCommandQueue())) return FG_ERR_NO_HOOK;
+    if (!FgHookInstall(q)) return FG_ERR_NO_HOOK;
     return FgHostInit(provider, multiplier, dllDir);
 }
 

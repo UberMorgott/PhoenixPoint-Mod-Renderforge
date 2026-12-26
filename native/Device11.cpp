@@ -16,21 +16,29 @@ struct Device11 : IDevice
     ID3D11Device* device;
     NVSDK_NGX_Parameter* params;   // capability params, reused for create/eval
     NVSDK_NGX_Handle* feature;
+    RfAtomic<int> featureReady;
     int ngxInitialized;
     int needsDriver;
     unsigned minDriverMajor, minDriverMinor;
     wchar_t dllDir[MAX_PATH];
 
-    // Sharpen pass (runs after NGX on the output UAV). Scratch = SRV copy of the output,
-    // since an in-place read+write of the same texture is a hazard.
+    // Sharpen/post pass (runs after NGX or directly in passthrough). When active on upscale, NGX writes `scratch`
+    // (UAV|SRV) and the post pass reads `scratchSrv` -> `outUav`, avoiding a full-screen CopyResource every frame.
+    // On passthrough, the post pass reads `colorSrv` -> `outUav` directly (0 copies) with `scratch` fallback.
     ID3D11ComputeShader* csVariant[2];   // [0] NIS sharpen-only, [1] analytic RCAS + grade; both stay resident once built
     ID3D11ComputeShader* cs;             // the variant this frame runs (not an extra reference)
     ID3D11Buffer* cb;              // 256 B dynamic cbuffer (NISConfig is 256 B; RCAS uses 16 B)
     ID3D11SamplerState* sampler;   // linear clamp, NIS samples uv
     ID3D11Texture2D* scratch;
     ID3D11ShaderResourceView* scratchSrv;
+    ID3D11ShaderResourceView* colorSrv;
+    ID3D11Resource* colorSrvRes;
     ID3D11UnorderedAccessView* outUav;
     ID3D11Resource* outUavRes;     // the resource outUav was built for
+    ID3D11Resource* colorCacheRes;
+    D3D11_TEXTURE2D_DESC colorCacheDesc;
+    ID3D11Resource* outCacheRes;
+    D3D11_TEXTURE2D_DESC outCacheDesc;
     unsigned scratchW, scratchH;
     DXGI_FORMAT scratchFmt;
 
@@ -42,16 +50,19 @@ struct Device11 : IDevice
     Device11() { Zero(); }
     void Zero()
     {
-        device = NULL; params = NULL; feature = NULL; ngxInitialized = 0; initCode = 0; needsDriver = 0;
+        device = NULL; params = NULL; feature = NULL; featureReady = 0; ngxInitialized = 0; initCode = 0; needsDriver = 0;
         minDriverMajor = minDriverMinor = 0; dllDir[0] = 0;
-        csVariant[0] = csVariant[1] = NULL; cs = NULL; cb = NULL; sampler = NULL; scratch = NULL; scratchSrv = NULL; outUav = NULL; outUavRes = NULL;
+        csVariant[0] = csVariant[1] = NULL; cs = NULL; cb = NULL; sampler = NULL;
+        scratch = NULL; scratchSrv = NULL; colorSrv = NULL; colorSrvRes = NULL; outUav = NULL; outUavRes = NULL;
+        colorCacheRes = NULL; memset(&colorCacheDesc, 0, sizeof(colorCacheDesc));
+        outCacheRes = NULL; memset(&outCacheDesc, 0, sizeof(outCacheDesc));
         scratchW = scratchH = 0; scratchFmt = DXGI_FORMAT_UNKNOWN;
         biasMask = NULL; biasMaskRtv = NULL; biasMaskW = biasMaskH = 0;
         lastCreate = (NVSDK_NGX_Result)0; lastEval = (NVSDK_NGX_Result)0; lastError = 0; sharpener = 0; sharpenDead = 0;
     }
 
     int Api() const override { return 11; }
-    bool FeatureAlive() const override { return feature != NULL; }
+    bool FeatureAlive() const override { return featureReady.load() != 0; }
     bool PostAlive() const override { return device != NULL; }
 
     void SharpenFail() { sharpenDead = 1; lastError = DLSS_ERR_SHARPEN; }
@@ -59,9 +70,11 @@ struct Device11 : IDevice
     void ReleaseSharpenViews()
     {
         if (outUav) { outUav->Release(); outUav = NULL; } outUavRes = NULL;
+        if (colorSrv) { colorSrv->Release(); colorSrv = NULL; } colorSrvRes = NULL;
         if (scratchSrv) { scratchSrv->Release(); scratchSrv = NULL; }
         if (scratch) { scratch->Release(); scratch = NULL; }
-        scratchW = scratchH = 0;
+        colorCacheRes = NULL; outCacheRes = NULL;
+        scratchW = scratchH = 0; scratchFmt = DXGI_FORMAT_UNKNOWN;
     }
 
     void ReleaseBiasMask()
@@ -114,46 +127,87 @@ struct Device11 : IDevice
         return 1;
     }
 
-    void Sharpen(ID3D11DeviceContext* ctx, ID3D11Resource* output, float sharpness,
-                 int lutPreset, float lutStrength, const SceneStyleParams& style, int colorVision, const GradeParams& adjust)
+    static bool QueryTexDesc(ID3D11Resource* res, ID3D11Resource*& cacheRes, D3D11_TEXTURE2D_DESC& cacheDesc)
     {
-        if (sharpenDead || !output || !device) return;
-        bool grade = PostShaderEnabled(lutPreset, lutStrength, style, colorVision, adjust);
-        if (!EnsureSharpenShader(grade)) return;
-
+        if (cacheRes == res) return true;
         ID3D11Texture2D* tex = NULL;
-        if (FAILED(output->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex)) || !tex) { SharpenFail(); return; }
-        D3D11_TEXTURE2D_DESC od = {}; tex->GetDesc(&od);
+        if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex)) || !tex) return false;
+        tex->GetDesc(&cacheDesc);
         tex->Release();
-        DXGI_FORMAT viewFmt = SharpenViewFormat(od.Format);
+        cacheRes = res;
+        return true;
+    }
 
-        if (!scratch || scratchW != od.Width || scratchH != od.Height || scratchFmt != od.Format) {
-            ReleaseSharpenViews();
-            D3D11_TEXTURE2D_DESC sd = od;
-            sd.BindFlags = D3D11_BIND_SHADER_RESOURCE; sd.MiscFlags = 0; sd.Usage = D3D11_USAGE_DEFAULT; sd.CPUAccessFlags = 0;
-            if (FAILED(device->CreateTexture2D(&sd, NULL, &scratch))) { SharpenFail(); return; }
-            D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
-            sv.Format = viewFmt; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
-            if (FAILED(device->CreateShaderResourceView(scratch, &sv, &scratchSrv))) { SharpenFail(); return; }
-            scratchW = od.Width; scratchH = od.Height; scratchFmt = od.Format;
-        }
-        if (outUavRes != output) {
-            if (outUav) { outUav->Release(); outUav = NULL; }
-            D3D11_UNORDERED_ACCESS_VIEW_DESC uv = {};
-            uv.Format = viewFmt; uv.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            if (FAILED(device->CreateUnorderedAccessView(output, &uv, &outUav))) { SharpenFail(); return; }
-            outUavRes = output;
-        }
+    bool EnsureOutUav(ID3D11Resource* output, const D3D11_TEXTURE2D_DESC& od)
+    {
+        if (outUavRes == output && outUav) return true;
+        if (outUav) { outUav->Release(); outUav = NULL; }
+        outUavRes = NULL;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uv = {};
+        uv.Format = SharpenViewFormat(od.Format); uv.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        if (FAILED(device->CreateUnorderedAccessView(output, &uv, &outUav)) || !outUav) { outUav = NULL; SharpenFail(); return false; }
+        outUavRes = output;
+        return true;
+    }
 
-        ctx->CopyResource(scratch, output);
+    bool EnsureScratch(const D3D11_TEXTURE2D_DESC& od)
+    {
+        if (scratch && scratchSrv && scratchW == od.Width && scratchH == od.Height && scratchFmt == od.Format) return true;
+        if (scratchSrv) { scratchSrv->Release(); scratchSrv = NULL; }
+        if (scratch) { scratch->Release(); scratch = NULL; }
+        scratchW = scratchH = 0; scratchFmt = DXGI_FORMAT_UNKNOWN;
+        D3D11_TEXTURE2D_DESC sd = od;
+        sd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        sd.MiscFlags = 0; sd.Usage = D3D11_USAGE_DEFAULT; sd.CPUAccessFlags = 0;
+        if (FAILED(device->CreateTexture2D(&sd, NULL, &scratch)) || !scratch) { scratch = NULL; SharpenFail(); return false; }
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = SharpenViewFormat(od.Format); sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateShaderResourceView(scratch, &sv, &scratchSrv)) || !scratchSrv) {
+            scratchSrv = NULL; scratch->Release(); scratch = NULL; SharpenFail(); return false;
+        }
+        scratchW = od.Width; scratchH = od.Height; scratchFmt = od.Format;
+        return true;
+    }
+
+    // Best-effort direct SRV on Unity's colorRT for zero-copy passthrough post-processing; failure falls back to scratch.
+    ID3D11ShaderResourceView* TryColorSrv(ID3D11Resource* color, const D3D11_TEXTURE2D_DESC& cd)
+    {
+        if (colorSrvRes == color && colorSrv) return colorSrv;
+        if (colorSrv) { colorSrv->Release(); colorSrv = NULL; }
+        colorSrvRes = NULL;
+        if (!(cd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) return NULL;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = SharpenViewFormat(cd.Format); sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateShaderResourceView(color, &sv, &colorSrv)) || !colorSrv) { colorSrv = NULL; return NULL; }
+        colorSrvRes = color;
+        return colorSrv;
+    }
+
+    bool DispatchSharpen(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* inputSrv, unsigned w, unsigned h,
+                         float sharpness, int lutPreset, float lutStrength, const SceneStyleParams& style,
+                         int colorVision, const GradeParams& adjust)
+    {
+        if (!cs || !cb || !sampler || !outUav || !inputSrv) { SharpenFail(); return false; }
+        int kind = sharpener;
         D3D11_MAPPED_SUBRESOURCE m = {};
         if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            FillSharpenConstants(m.pData, sharpener, sharpness, od.Width, od.Height, lutPreset, lutStrength, false, style, colorVision, adjust);
+            FillSharpenConstants(m.pData, kind, sharpness, w, h, lutPreset, lutStrength, false, style, colorVision, adjust);
             ctx->Unmap(cb, 0);
-        } else { SharpenFail(); return; }
+        } else { SharpenFail(); return false; }
 
-        // NGX and Unity share this immediate context. Preserve every CS slot we touch, then release the Get refs.
-        ID3D11ComputeShader* oldCs = NULL; ID3D11ClassInstance* oldClasses[256] = {}; UINT oldClassCount = 256;
+        // NGX and Unity share this immediate context. Preserve OM RTV/DSV and every CS slot we touch, then release Get refs.
+        // Unbind OM render targets around CS dispatch so reading colorRT as SRV (or writing outRT as UAV) never hits a
+        // D3D11 RTV/SRV hazard (which silently substitutes NULL SRV).
+        // Do not zero-init oldClasses[256] (2 KB/frame): CSGetShader writes oldClassCount (0 when unused).
+        ID3D11RenderTargetView* oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        ID3D11DepthStencilView* oldDsv = NULL;
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, &oldDsv);
+        bool hadOm = oldDsv != NULL;
+        for (UINT i = 0; !hadOm && i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            if (oldRtvs[i]) hadOm = true;
+        if (hadOm) ctx->OMSetRenderTargets(0, NULL, NULL);
+
+        ID3D11ComputeShader* oldCs = NULL; ID3D11ClassInstance* oldClasses[256]; UINT oldClassCount = 256;
         ID3D11Buffer* oldCb = NULL; ID3D11SamplerState* oldSampler = NULL;
         ID3D11ShaderResourceView* oldSrv = NULL; ID3D11UnorderedAccessView* oldUav = NULL;
         ctx->CSGetShader(&oldCs, oldClasses, &oldClassCount);
@@ -164,10 +218,10 @@ struct Device11 : IDevice
         ctx->CSSetShader(cs, NULL, 0);
         ctx->CSSetConstantBuffers(0, 1, &cb);
         ctx->CSSetSamplers(0, 1, &sampler);
-        ctx->CSSetShaderResources(0, 1, &scratchSrv);
+        ctx->CSSetShaderResources(0, 1, &inputSrv);
         ctx->CSSetUnorderedAccessViews(0, 1, &outUav, NULL);
-        unsigned g = SharpenGroupSize(sharpener);
-        ctx->Dispatch((od.Width + g - 1) / g, (od.Height + g - 1) / g, 1);
+        unsigned g = SharpenGroupSize(kind);
+        ctx->Dispatch((w + g - 1) / g, (h + g - 1) / g, 1);
         // Unbind our read/write hazard first, then restore the exact caller state.
         ID3D11UnorderedAccessView* nullUav = NULL; ID3D11ShaderResourceView* nullSrv = NULL;
         ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, NULL);
@@ -177,9 +231,14 @@ struct Device11 : IDevice
         ctx->CSSetSamplers(0, 1, &oldSampler);
         ctx->CSSetShaderResources(0, 1, &oldSrv);
         ctx->CSSetUnorderedAccessViews(0, 1, &oldUav, NULL);
+        if (hadOm) ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv);
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            if (oldRtvs[i]) oldRtvs[i]->Release();
+        if (oldDsv) oldDsv->Release();
         if (oldUav) oldUav->Release(); if (oldSrv) oldSrv->Release();
         if (oldSampler) oldSampler->Release(); if (oldCb) oldCb->Release(); if (oldCs) oldCs->Release();
         for (UINT i = 0; i < oldClassCount; ++i) if (oldClasses[i]) oldClasses[i]->Release();
+        return true;
     }
 
     int Init(void* nativeResource, const wchar_t* inDllDir, const wchar_t* logDir) override
@@ -197,7 +256,7 @@ struct Device11 : IDevice
         NVSDK_NGX_FeatureCommonInfo common = {};
         common.PathListInfo.Path = paths;
         common.PathListInfo.Length = inDllDir ? 1 : 0;
-        common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+        common.LoggingInfo.MinimumLoggingLevel = RfNgxLogLevel();
 
         // DEV ONLY (RfFakeInitCode, Device.h): =2 does not CALL NVSDK_NGX_D3D11_Init_with_ProjectID at all, it
         // supplies the failing result in its place, so the REAL branch below runs (device retention included) and
@@ -249,7 +308,7 @@ struct Device11 : IDevice
     void Create(const CreateParams& cp) override
     {
         if (!params || !device) { lastCreate = NVSDK_NGX_Result_FAIL_NotInitialized; return; }
-        if (feature) { NVSDK_NGX_D3D11_ReleaseFeature(feature); feature = NULL; }
+        if (feature) { featureReady = 0; NVSDK_NGX_D3D11_ReleaseFeature(feature); feature = NULL; }
         if (!cp.w || !cp.outW) { lastCreate = NVSDK_NGX_Result_FAIL_InvalidParameter; return; }
         SetPresetHints(params, cp.preset);
 
@@ -264,46 +323,59 @@ struct Device11 : IDevice
         ID3D11DeviceContext* ctx = NULL;
         device->GetImmediateContext(&ctx);
         if (!ctx) { lastCreate = NVSDK_NGX_Result_FAIL_PlatformError; return; }
-        lastCreate = NGX_D3D11_CREATE_DLSS_EXT(ctx, &feature, params, &dcp);
+        NVSDK_NGX_Result r = NGX_D3D11_CREATE_DLSS_EXT(ctx, &feature, params, &dcp);
         ctx->Release();
-        if (NVSDK_NGX_FAILED(lastCreate)) { feature = NULL; lastError = (int)lastCreate; }
-    }
-
-    static int SameSize(ID3D11Resource* a, ID3D11Resource* b)
-    {
-        ID3D11Texture2D* ta = NULL; ID3D11Texture2D* tb = NULL;
-        D3D11_TEXTURE2D_DESC da = {}, db = {};
-        if (FAILED(a->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&ta)) || !ta) return 0;
-        if (FAILED(b->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tb)) || !tb) { ta->Release(); return 0; }
-        ta->GetDesc(&da); tb->GetDesc(&db);
-        ta->Release(); tb->Release();
-        return da.Width == db.Width && da.Height == db.Height;
+        if (NVSDK_NGX_FAILED(r)) { feature = NULL; featureReady = 0; lastCreate = r; lastError = (int)r; }
+        else { lastCreate = r; featureReady = 1; }
     }
 
     void Evaluate(const FrameParams& fp, bool passthrough) override
     {
         ID3D11Resource* color = (ID3D11Resource*)fp.color;
         ID3D11Resource* output = (ID3D11Resource*)fp.output;
-        if (!device) { lastEval = NVSDK_NGX_Result_FAIL_NotInitialized; lastError = (int)lastEval; return; }
+        if (!device) { lastEval = NVSDK_NGX_Result_FAIL_NotInitialized; lastError = (int)NVSDK_NGX_Result_FAIL_NotInitialized; return; }
         if (!color || !output || (!passthrough && (!fp.depth || !fp.mv))) {
-            lastEval = NVSDK_NGX_Result_FAIL_MissingInput; lastError = (int)lastEval; return;
+            lastEval = NVSDK_NGX_Result_FAIL_MissingInput; lastError = (int)NVSDK_NGX_Result_FAIL_MissingInput; return;
         }
         ID3D11DeviceContext* ctx = NULL;
         device->GetImmediateContext(&ctx);
         if (!ctx) { lastEval = NVSDK_NGX_Result_FAIL_PlatformError; lastError = DLSS_ERR_NO_CONTEXT; return; }
+        bool grade = PostShaderEnabled(fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade);
+        bool wantPost = fp.sharpness > 0.0f || grade;
         if (passthrough) {
-            if (SameSize(color, output)) {
-                ctx->CopyResource(output, color); lastEval = NVSDK_NGX_Result_Success;
-                if (fp.sharpness > 0.0f || PostShaderEnabled(fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade))
-                    Sharpen(ctx, output, fp.sharpness, fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade);
+            bool same = QueryTexDesc(color, colorCacheRes, colorCacheDesc)
+                     && QueryTexDesc(output, outCacheRes, outCacheDesc)
+                     && colorCacheDesc.Width == outCacheDesc.Width
+                     && colorCacheDesc.Height == outCacheDesc.Height;
+            if (same) {
+                bool ranPost = false;
+                if (wantPost && !sharpenDead && EnsureSharpenShader(grade) && EnsureOutUav(output, outCacheDesc)) {
+                    ID3D11ShaderResourceView* inSrv = (color != output) ? TryColorSrv(color, colorCacheDesc) : NULL;
+                    if (!inSrv && EnsureScratch(outCacheDesc)) {
+                        ctx->CopyResource(scratch, color);
+                        inSrv = scratchSrv;
+                    }
+                    if (inSrv) {
+                        ranPost = DispatchSharpen(ctx, inSrv, outCacheDesc.Width, outCacheDesc.Height,
+                                                  fp.sharpness, fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade);
+                    }
+                }
+                if (!ranPost && output != color) ctx->CopyResource(output, color);
+                lastEval = NVSDK_NGX_Result_Success;
             }
             else { lastEval = NVSDK_NGX_Result_FAIL_InvalidParameter; lastError = DLSS_ERR_PASSTHROUGH_SIZE; }
         } else if (!feature || !params) {
-            lastEval = NVSDK_NGX_Result_FAIL_FeatureNotFound; lastError = (int)lastEval;
+            lastEval = NVSDK_NGX_Result_FAIL_FeatureNotFound; lastError = (int)NVSDK_NGX_Result_FAIL_FeatureNotFound;
         } else {
+            bool doPost = wantPost && !sharpenDead
+                       && QueryTexDesc(output, outCacheRes, outCacheDesc)
+                       && EnsureSharpenShader(grade)
+                       && EnsureOutUav(output, outCacheDesc)
+                       && EnsureScratch(outCacheDesc);
+
             NVSDK_NGX_D3D11_DLSS_Eval_Params ep = {};
             ep.Feature.pInColor = color;
-            ep.Feature.pInOutput = output;
+            ep.Feature.pInOutput = doPost ? (ID3D11Resource*)scratch : output;
             ep.Feature.InSharpness = 0;   // deprecated in SDK 310; our own pass uses fp.sharpness
             ep.pInDepth = (ID3D11Resource*)fp.depth;
             ep.pInMotionVectors = (ID3D11Resource*)fp.mv;
@@ -318,19 +390,23 @@ struct Device11 : IDevice
             ep.InFrameTimeDeltaInMsec = fp.dtMs;
             // DIAG: subrect base stays (0,0) from the zero-init; NULL when creation failed = same as mode 0.
             if (fp.biasMaskMode != 0) ep.pInBiasCurrentColorMask = BiasMask(ctx, fp.renderW, fp.renderH, fp.biasMaskMode);
-            lastEval = NGX_D3D11_EVALUATE_DLSS_EXT(ctx, feature, params, &ep);
-            if (NVSDK_NGX_FAILED(lastEval)) lastError = (int)lastEval;
-            else if (fp.sharpness > 0.0f || PostShaderEnabled(fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade))
-                Sharpen(ctx, output, fp.sharpness, fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade);
+            NVSDK_NGX_Result r = NGX_D3D11_EVALUATE_DLSS_EXT(ctx, feature, params, &ep);
+            lastEval = r;
+            if (NVSDK_NGX_FAILED(r)) lastError = (int)r;
+            else if (doPost && !DispatchSharpen(ctx, scratchSrv, outCacheDesc.Width, outCacheDesc.Height,
+                                                fp.sharpness, fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade)) {
+                ctx->CopyResource(output, scratch);
+            }
         }
         ctx->Release();
     }
 
     bool ReleaseFeature() override
     {
-        ReleaseSharpenViews();   // outUav refs a Unity RT the driver frees after this event acknowledges retirement
+        ReleaseSharpenViews();   // outUav/colorSrv ref Unity RTs the driver frees after this event acknowledges retirement
         ReleaseBiasMask();
-        if (!feature) return true;
+        if (!feature) { featureReady = 0; return true; }
+        featureReady = 0;
         if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D11_ReleaseFeature(feature))) return false;
         feature = NULL;
         return true;

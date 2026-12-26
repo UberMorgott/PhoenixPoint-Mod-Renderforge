@@ -227,8 +227,8 @@ DLSS_API int __cdecl Fg_Provider(void);
 DLSS_API const char* __cdecl Fg_Status(void);
 // Why the last Fg_Init failed, static text ("" when unknown / none): the picker's tooltip.
 DLSS_API const char* __cdecl Fg_Reason(void);
-// Main thread. Destroys the chain SYNCHRONOUSLY (waits for the render thread to leave it) and returns 1; 0 = the
-// render thread never left within the bound and the chain stays parked (Fg_Pump retries). The hook stays inert.
+// Main thread. Non-blocking teardown: detaches and destroys the chain if nobody is pinned and GPU/provider
+// retirement is ready (returns 1); returns 0 while still pinned or retiring (Fg_Pump retries). Hook stays inert.
 DLSS_API int __cdecl Fg_Shutdown(void);
 // Main thread, every frame. The render/UI threads only DETACH a chain (resize, Present failure, window recreated);
 // this destroys it. Returns 1 when nothing is left to destroy.
@@ -245,4 +245,13 @@ DLSS_API int __cdecl Fg_CaptureStatus(void);
 
 #ifdef __cplusplus
 }
+
+// Internal C++ accessors for Unity's D3D12 objects, cached on the render thread so main-thread callers never
+// violate IUnityGraphicsD3D12v5's render-thread-only contract.
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+struct ID3D12Fence;
+DLSS_API ID3D12Device* RfUnityD3D12Device();
+DLSS_API ID3D12CommandQueue* RfUnityD3D12Queue();
+DLSS_API ID3D12Fence* RfUnityD3D12FrameFence();
 #endif

@@ -35,7 +35,7 @@ if (-not $SkipNative) {
 }
 $nativeDll = Join-Path $root 'build\out\RenderforgeNative.dll'
 $ngxDll    = Join-Path $root 'build\out\nvngx_dlss.dll'
-# AMD FidelityFX (FSR): the loader plus the upscaler DLL that contains 4.1.1 ML and the 3.1.5 fallback.
+# AMD FidelityFX (FSR): the loader plus the upscaler DLL that contains 4.1.2 ML and the 3.1.6 fallback.
 $amdLoader   = Join-Path $root 'build\out\amd_fidelityfx_loader_dx12.dll'
 $amdUpscaler = Join-Path $root 'build\out\amd_fidelityfx_upscaler_dx12.dll'
 $amdFrameGen = Join-Path $root 'build\out\amd_fidelityfx_framegeneration_dx12.dll'
@@ -44,7 +44,7 @@ $xessDll     = Join-Path $root 'build\out\libxess.dll'
 # Intel XeSS-FG + XeLL runtimes: frame generation on the child HWND (FgXess.cpp), both delay-loaded by the shim.
 $xessFgDll   = Join-Path $root 'build\out\libxess_fg.dll'
 $xellDll     = Join-Path $root 'build\out\libxell.dll'
-# NVIDIA Streamline 2.14.1 (DLSS-G / MFG + Reflex + PCL, FgStreamline.cpp): interposer + plugins + the DLSS-G NGX model.
+# NVIDIA Streamline 2.14.16 (DLSS-G / MFG + Reflex + PCL, FgStreamline.cpp): interposer + plugins + the DLSS-G NGX model.
 $slDlls      = @('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll') | ForEach-Object { Join-Path $root "build\out\$_" }
 foreach ($f in @($nativeDll, $ngxDll, $amdLoader, $amdUpscaler, $amdFrameGen, $xessDll, $xessFgDll, $xellDll) + $slDlls) { if (-not (Test-Path $f)) { throw "missing $f - run build-native.ps1" } }
 

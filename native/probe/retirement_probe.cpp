@@ -143,6 +143,7 @@ int main()
         static IUnityGraphicsD3D12v5 fake = {};
         fake.GetDevice = FakeDevice; fake.GetFrameFence = FakeFrameFence; fake.GetNextFrameFenceValue = FakeNextFrame; fake.GetCommandQueue = FakeQueue;
         g_unityD3D12 = &fake;
+        Dlss_TestSetUnityD3D12(&fake);
         ProbeProvider pp;
         H.state = kLive; H.enabled = 0; H.c.prov = &pp; H.provWant = -1; H.provOn = -1; H.evDone = 0; H.quiesceSkip = 0; H.prepared = 0; H.idle = 0;
         H.nQuiesce = H.nQuiesceFail = 0;
@@ -287,6 +288,7 @@ int main()
         H.c.app = NULL; H.c.shadow = NULL;
         Check(FgHostShutdown() && FgHostRetired() && pp.lastOn == 0, "probe chain torn down, provider switched off detached");
         g_unityD3D12 = NULL;
+        Dlss_TestSetUnityD3D12(NULL);
         s_queue->Release(); s_frameFence->Release();
     }
     D3D12Ring ring; ring.Attach(device); ring.submitted[0] = 1;

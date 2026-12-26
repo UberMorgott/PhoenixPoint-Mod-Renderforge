@@ -18,11 +18,13 @@ const UINT WM_RF_DESTROY = WM_APP + 0x52;
 const UINT WM_RF_PROBE   = WM_APP + 0x53;   // samples hit-test + focus on the UI thread
 
 const wchar_t kClass[] = L"RenderforgeFgWnd";
+const wchar_t kOrigProp[] = L"RenderforgeFgOrigProc"; // per-HWND original WNDPROC; survives Unsubclass() if an overlay sits above us
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 HWND    g_parent = NULL;
 HWND    g_child = NULL;
-WNDPROC g_origProc = NULL;
+enum { kPendingMax = 16 };
+HWND    g_pendingDestroy[kPendingMax] = {};  // children posted for async destroy; synchronously drained in FgWndUnload
 int     g_shown = 1;                         // FgWndShow state: FitChild must not re-show a child the host hid
 FgWndProbe g_probe = {};
 
@@ -32,18 +34,36 @@ struct Locked
     ~Locked() { ReleaseSRWLockExclusive(&g_lock); }
 };
 
+void AddPendingLocked(HWND c)
+{
+    if (!c) return;
+    int freeSlot = -1;
+    for (int i = 0; i < kPendingMax; ++i) {
+        if (g_pendingDestroy[i] == c) return;
+        if (!g_pendingDestroy[i] && freeSlot < 0) freeSlot = i;
+    }
+    if (freeSlot >= 0) g_pendingDestroy[freeSlot] = c;
+}
+
+void RemovePendingLocked(HWND c)
+{
+    for (int i = 0; i < kPendingMax; ++i)
+        if (g_pendingDestroy[i] == c) g_pendingDestroy[i] = NULL;
+}
+
 HWND Parent() { Locked lk; return g_parent; }
 HWND Child()  { Locked lk; return g_child; }
 
 LRESULT CALLBACK ChildProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
+    case WM_RF_DESTROY:    DestroyWindow(h); return 0;
     case WM_NCHITTEST:     return HTTRANSPARENT;          // mouse goes to the parent (same thread)
     case WM_ERASEBKGND:    return 1;
     case WM_PAINT:         ValidateRect(h, NULL); return 0;
     case WM_SETFOCUS:      { HWND p = Parent(); if (p) SetFocus(p); return 0; }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_DESTROY:       { Locked lk; if (h == g_child) g_child = NULL; return 0; }
+    case WM_DESTROY:       { Locked lk; if (h == g_child) g_child = NULL; RemovePendingLocked(h); return 0; }
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -58,8 +78,27 @@ void FitChild()
 
 LRESULT CALLBACK ParentProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    WNDPROC orig;
-    { Locked lk; orig = g_origProc; }
+    WNDPROC orig = (WNDPROC)GetPropW(h, kOrigProp);
+    if (m == WM_NCDESTROY) {
+        // Unity is recreating its HWND: the child died with it (DestroyWindow destroys children first), the
+        // subclass dies here, and the chain built on this window goes with them. DETACH only - the main thread's
+        // pump destroys the chain; never a vendor teardown or a wait for the render thread on the UI thread.
+        RemovePropW(h, kOrigProp);
+        bool wasActive = false;
+        {
+            Locked lk;
+            if (h == g_parent) { g_child = NULL; g_parent = NULL; wasActive = true; }
+        }
+        if (wasActive) {
+            FgLog("wnd: parent %p WM_NCDESTROY", (void*)h);
+            FgHostTearDown("parent WM_NCDESTROY");
+            FgHookForgetApp();
+        }
+        return orig ? CallWindowProcW(orig, h, m, w, l) : DefWindowProcW(h, m, w, l);
+    }
+    // If Unsubclass left ParentProc in an overlay's chain (detached from g_parent), forward passively.
+    if (h != Parent()) return orig ? CallWindowProcW(orig, h, m, w, l) : DefWindowProcW(h, m, w, l);
+
     switch (m) {
     case WM_RF_CREATE: {
         if (HWND c = Child()) return (LRESULT)c;
@@ -83,9 +122,6 @@ LRESULT CALLBACK ParentProc(HWND h, UINT m, WPARAM w, LPARAM l)
         FitChild();
         return (LRESULT)c;
     }
-    case WM_RF_DESTROY:                                      // wParam = the exact child to destroy (a newer one may exist)
-        if (w) DestroyWindow((HWND)w);
-        return 0;
     case WM_RF_PROBE: {
         RECT r; GetClientRect(h, &r);
         POINT c = { (r.right - r.left) / 2, (r.bottom - r.top) / 2 };
@@ -115,18 +151,8 @@ LRESULT CALLBACK ParentProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DPICHANGED:
         FgHostTearDown(m == WM_DISPLAYCHANGE ? "WM_DISPLAYCHANGE" : "WM_DPICHANGED");   // the driver rebuilds (Fg_Alive -> 0)
         break;
-    case WM_NCDESTROY: {
-        // Unity is recreating its HWND: the child died with it (DestroyWindow destroys children first), the
-        // subclass dies here, and the chain built on this window goes with them. DETACH only - the main thread's
-        // pump destroys the chain; never a vendor teardown or a wait for the render thread on the UI thread.
-        FgLog("wnd: parent %p WM_NCDESTROY", (void*)h);
-        { Locked lk; g_child = NULL; g_parent = NULL; g_origProc = NULL; }
-        FgHostTearDown("parent WM_NCDESTROY");
-        FgHookForgetApp();
-        return CallWindowProcW(orig, h, m, w, l);
     }
-    }
-    return CallWindowProcW(orig, h, m, w, l);
+    return orig ? CallWindowProcW(orig, h, m, w, l) : DefWindowProcW(h, m, w, l);
 }
 
 // Bounded cross-thread SendMessage: direct call on the window's own thread, else waits at most `ms`.
@@ -140,14 +166,26 @@ bool Send(UINT m, DWORD ms, LRESULT* out)
     return ok != 0;
 }
 
-// Put the parent's own WndProc back if we are still the top of its chain (a subclass on top of ours keeps it).
+// Put the parent's own WndProc back if we are still the top of its chain; otherwise leave kOrigProp on the HWND so
+// ParentProc keeps forwarding safely until WM_NCDESTROY.
 void Unsubclass()
 {
-    HWND p; WNDPROC orig;
-    { Locked lk; p = g_parent; orig = g_origProc; g_parent = NULL; g_origProc = NULL; }
-    if (!p || !orig || !IsWindow(p)) return;
-    if ((WNDPROC)GetWindowLongPtrW(p, GWLP_WNDPROC) == ParentProc) { SetWindowLongPtrW(p, GWLP_WNDPROC, (LONG_PTR)orig); FgLog("wnd: restored WndProc of %p", (void*)p); }
-    else FgLog("wnd: %p subclassed on top of us - WndProc left alone", (void*)p);
+    HWND p;
+    { Locked lk; p = g_parent; g_parent = NULL; }
+    if (!p || !IsWindow(p)) return;
+    WNDPROC orig = (WNDPROC)GetPropW(p, kOrigProp);
+    if (!orig) return;
+    if ((WNDPROC)GetWindowLongPtrW(p, GWLP_WNDPROC) == ParentProc) {
+        SetLastError(0);
+        if (SetWindowLongPtrW(p, GWLP_WNDPROC, (LONG_PTR)orig) != 0) {
+            RemovePropW(p, kOrigProp);
+            FgLog("wnd: restored WndProc of %p", (void*)p);
+        } else {
+            FgLog("wnd: failed to restore WndProc of %p (%lu) - orig kept on HWND", (void*)p, GetLastError());
+        }
+    } else {
+        FgLog("wnd: %p subclassed on top of us - WndProc left alone (orig kept on HWND)", (void*)p);
+    }
 }
 
 } // namespace
@@ -156,12 +194,34 @@ HWND FgWndCreate(HWND parent)
 {
     if (Parent() && Parent() != parent) { FgWndDestroy(); Unsubclass(); }
     { Locked lk; g_parent = parent; }
-    WNDPROC orig; { Locked lk; orig = g_origProc; }
-    if (!orig) {
-        orig = (WNDPROC)SetWindowLongPtrW(parent, GWLP_WNDPROC, (LONG_PTR)ParentProc);
-        if (!orig) { g_probe.createErr = GetLastError(); FgLog("wnd: subclass failed (%lu)", g_probe.createErr); Locked lk; g_parent = NULL; return NULL; }
-        { Locked lk; g_origProc = orig; }
-        FgLog("wnd: subclassed %p (orig %p) from tid %u, window tid %u", (void*)parent, (void*)orig,
+    if (!GetPropW(parent, kOrigProp)) {
+        // Seed kOrigProp BEFORE installing ParentProc so a concurrent message on the UI thread never sees NULL.
+        WNDPROC cur = (WNDPROC)GetWindowLongPtrW(parent, GWLP_WNDPROC);
+        if (!cur || cur == ParentProc) { g_probe.createErr = GetLastError(); FgLog("wnd: invalid orig WndProc %p", (void*)cur); Locked lk; g_parent = NULL; return NULL; }
+        if (!SetPropW(parent, kOrigProp, (HANDLE)cur)) {
+            g_probe.createErr = GetLastError();
+            FgLog("wnd: SetPropW failed (%lu)", g_probe.createErr);
+            Locked lk; g_parent = NULL;
+            return NULL;
+        }
+        WNDPROC prev = (WNDPROC)SetWindowLongPtrW(parent, GWLP_WNDPROC, (LONG_PTR)ParentProc);
+        if (!prev) {
+            g_probe.createErr = GetLastError();
+            RemovePropW(parent, kOrigProp);
+            FgLog("wnd: subclass failed (%lu)", g_probe.createErr);
+            Locked lk; g_parent = NULL;
+            return NULL;
+        }
+        if (prev != cur && !SetPropW(parent, kOrigProp, (HANDLE)prev)) {
+            g_probe.createErr = GetLastError();
+            FgLog("wnd: SetPropW update failed (%lu)", g_probe.createErr);
+            if ((WNDPROC)GetWindowLongPtrW(parent, GWLP_WNDPROC) == ParentProc &&
+                SetWindowLongPtrW(parent, GWLP_WNDPROC, (LONG_PTR)prev) != 0)
+                RemovePropW(parent, kOrigProp);
+            Locked lk; g_parent = NULL;
+            return NULL;
+        }
+        FgLog("wnd: subclassed %p (orig %p) from tid %u, window tid %u", (void*)parent, (void*)prev,
               (unsigned)GetCurrentThreadId(), (unsigned)GetWindowThreadProcessId(parent, NULL));
     }
     LRESULT h = 0;
@@ -172,13 +232,14 @@ HWND FgWndCreate(HWND parent)
 
 void FgWndDestroy(void)
 {
-    HWND c, p;
-    { Locked lk; c = g_child; p = g_parent; g_child = NULL; }
-    if (!c || !p) return;
+    HWND c;
+    { Locked lk; c = g_child; g_child = NULL; if (c) AddPendingLocked(c); }
+    if (!c) return;
     ShowWindowAsync(c, SW_HIDE);                            // safe from any thread; the destroy runs on the UI thread
-    if (!PostMessageW(p, WM_RF_DESTROY, (WPARAM)c, 0)) {
-        FgLog("wnd: WM_RF_DESTROY post failed (%lu) - child %p kept for the next destroy", GetLastError(), (void*)c);
-        Locked lk; if (!g_child) g_child = c;               // still ours: retried by the next FgWndDestroy
+    if (!PostMessageW(c, WM_RF_DESTROY, 0, 0)) {
+        FgLog("wnd: WM_RF_DESTROY post failed (%lu) - child %p kept for retry", GetLastError(), (void*)c);
+        if (!IsWindow(c)) { Locked lk; RemovePendingLocked(c); }
+        else { Locked lk; if (!g_child) g_child = c; }      // still ours: retried by the next FgWndDestroy / FgWndUnload
     }
 }
 
@@ -196,15 +257,42 @@ bool FgWndIsOurs(HWND h)
     return h && GetClassNameW(h, cls, 64) && wcscmp(cls, kClass) == 0;
 }
 
-// Plugin unload, main thread. The window's own thread is the main thread in a Unity player, so the child can go
-// synchronously; otherwise the bounded Send does the same from here.
+// Plugin unload, main thread. Destroy the live child AND any children still queued for async WM_RF_DESTROY
+// directly via ChildProc; entries stay tracked until WM_DESTROY (or confirmed gone) so failures are not silently dropped.
 void FgWndUnload(void)
 {
-    HWND c, p;
-    { Locked lk; c = g_child; p = g_parent; g_child = NULL; }
-    if (c && p && IsWindow(c)) {
-        if (GetWindowThreadProcessId(p, NULL) == GetCurrentThreadId()) DestroyWindow(c);
-        else { DWORD_PTR r = 0; SendMessageTimeoutW(p, WM_RF_DESTROY, (WPARAM)c, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &r); }
+    HWND list[kPendingMax + 1] = {};
+    int n = 0;
+    {
+        Locked lk;
+        if (g_child) { AddPendingLocked(g_child); list[n++] = g_child; g_child = NULL; }
+        for (int i = 0; i < kPendingMax; ++i) {
+            HWND h = g_pendingDestroy[i];
+            if (!h) continue;
+            bool seen = false;
+            for (int j = 0; j < n; ++j) if (list[j] == h) { seen = true; break; }
+            if (!seen) list[n++] = h;
+        }
+    }
+    const DWORD curTid = GetCurrentThreadId();
+    for (int i = 0; i < n; ++i) {
+        HWND c = list[i];
+        if (!c) continue;
+        if (!IsWindow(c)) { Locked lk; RemovePendingLocked(c); continue; }
+        if (GetWindowThreadProcessId(c, NULL) == curTid) {
+            if (!DestroyWindow(c)) {
+                FgLog("wnd: unload DestroyWindow(%p) failed (%lu)", (void*)c, GetLastError());
+                if (!IsWindow(c)) { Locked lk; RemovePendingLocked(c); }
+            }
+        } else {
+            DWORD_PTR r = 0;
+            if (!SendMessageTimeoutW(c, WM_RF_DESTROY, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &r)) {
+                FgLog("wnd: unload WM_RF_DESTROY(%p) failed (%lu) - kept pending", (void*)c, GetLastError());
+                if (!IsWindow(c)) { Locked lk; RemovePendingLocked(c); }
+            } else if (IsWindow(c)) {
+                FgLog("wnd: unload child %p still alive after WM_RF_DESTROY - kept pending", (void*)c);
+            }
+        }
     }
     Unsubclass();
     UnregisterClassW(kClass, GetModuleHandleW(NULL));       // fails harmlessly while a window of the class still exists
@@ -212,8 +300,8 @@ void FgWndUnload(void)
 
 const FgWndProbe* FgWndProbeNow(void)
 {
-    bool live; { Locked lk; live = g_parent && g_origProc; }
-    if (live) Send(WM_RF_PROBE, 200, NULL);
-    g_probe.parent = Parent();
+    HWND p = Parent();
+    if (p && GetPropW(p, kOrigProp)) Send(WM_RF_PROBE, 200, NULL);
+    g_probe.parent = p;
     return &g_probe;
 }

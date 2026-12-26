@@ -57,23 +57,26 @@ unsigned char    g_hookAtInstall[2][kEntryBytes];    // first bytes of HookPrese
 // the pointer compare in the hooks safe: the object cannot die and its address cannot be reused while latched.
 SRWLOCK          g_appLock = SRWLOCK_INIT;
 IDXGISwapChain3* g_app = NULL;
+IDXGISwapChain3* volatile g_appFast = NULL;   // lock-free mirror of g_app for the Present hot path (compared, never dereferenced)
 HWND             g_appHwnd = NULL;
 DXGI_SWAP_CHAIN_DESC1 g_appDesc = {};
-int              g_appGaveUp = 0;      // the first candidate was not IDXGISwapChain3: stop trying
+volatile LONG    g_appGaveUp = 0;      // the first candidate was not IDXGISwapChain3: stop trying
 
 HWND             g_dummyHwnd = NULL;
 IDXGISwapChain1* g_dummy = NULL;
 ID3D12CommandQueue* g_queue = NULL;
-ID3D12Device*    g_device = NULL;      // g_queue's device, for the identity check (not owned)
+ID3D12Device*    g_device = NULL;      // g_queue's device, for the identity check (not owned), guarded by g_appLock
+unsigned long long g_deviceGen = 0;    // bumped on every device bind/reset under g_appLock; stops stale NoteApp publishes
 int              g_installed = 0;
 volatile LONG    g_inHook = 0;         // hooks in flight; FgHookRemove drains it
 
-// Presented-frame counter (0.5 s window).
+// Presented-frame counter (0.5 s window), thread-safe across presenting thread, AMD callback thread, and main thread.
+SRWLOCK          g_countLock = SRWLOCK_INIT;
 LARGE_INTEGER    g_freq = {};
 LARGE_INTEGER    g_windowStart = {};
 long long        g_windowCount = 0;
-long long        g_total = 0;
-volatile long    g_fps = 0;
+volatile LONG64  g_total = 0;
+volatile LONG    g_fps = 0;
 
 FILE*            g_log = NULL;
 
@@ -177,17 +180,22 @@ HRESULT Reentered(IDXGISwapChain* self, UINT sync, UINT flags, const DXGI_PRESEN
     return t_lastHr;
 }
 
-void CountPresent()
+void CountPresents(int n)
 {
-    if (g_freq.QuadPart == 0) { QueryPerformanceFrequency(&g_freq); QueryPerformanceCounter(&g_windowStart); }
-    ++g_total; ++g_windowCount;
+    if (n <= 0) return;
+    InterlockedExchangeAdd64(&g_total, (LONG64)n);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    AcquireSRWLockExclusive(&g_countLock);
+    if (g_freq.QuadPart == 0) { QueryPerformanceFrequency(&g_freq); g_windowStart = now; }
+    g_windowCount += n;
     double dt = double(now.QuadPart - g_windowStart.QuadPart) / double(g_freq.QuadPart);
     if (dt >= 0.5) {
-        g_fps = (long)(double(g_windowCount) / dt + 0.5);
+        InterlockedExchange(&g_fps, (LONG)(double(g_windowCount) / dt + 0.5));
         g_windowStart = now; g_windowCount = 0;
     }
+    ReleaseSRWLockExclusive(&g_countLock);
 }
+void CountPresent() { CountPresents(1); }
 
 bool IsOurWindow(HWND h)
 {
@@ -197,8 +205,12 @@ bool IsOurWindow(HWND h)
 }
 
 // The chain a foreign `this` must be before it is latched as the app chain.
-bool Validate(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC* d)
+bool Validate(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC* d, unsigned long long* outGen)
 {
+    ID3D12Device* wantDev = NULL;
+    unsigned long long gen = 0;
+    { AppLocked lk; wantDev = g_device; gen = g_deviceGen; }
+    if (!wantDev) return false;
     if (FAILED(sc->GetDesc(d)) || !d->OutputWindow || !IsWindow(d->OutputWindow)) return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(d->OutputWindow, &pid);
@@ -207,8 +219,9 @@ bool Validate(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC* d)
     if (!d->BufferDesc.Width || !d->BufferDesc.Height || d->BufferDesc.Format == DXGI_FORMAT_UNKNOWN) return false;
     ID3D12Device* dev = NULL;
     if (FAILED(sc->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) || !dev) return false;
-    bool same = dev == g_device;
+    bool same = dev == wantDev;
     dev->Release();
+    if (same && outGen) *outGen = gen;
     return same;
 }
 
@@ -217,11 +230,15 @@ void NoteApp(IDXGISwapChain* sc)
 {
     { AppLocked lk; if (g_app || g_appGaveUp) return; }
     DXGI_SWAP_CHAIN_DESC d = {};
-    if (!Validate(sc, &d)) return;
+    unsigned long long gen = 0;
+    if (!Validate(sc, &d, &gen)) return;
     IDXGISwapChain3* sc3 = NULL;
     if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3) {
-        FgLog("hook: app swapchain is not IDXGISwapChain3 - FG needs it, giving up on discovery");
-        g_appGaveUp = 1;
+        AppLocked lk;
+        if (g_deviceGen == gen && g_device) {
+            FgLog("hook: app swapchain is not IDXGISwapChain3 - FG needs it, giving up on discovery");
+            InterlockedExchange(&g_appGaveUp, 1);
+        }
         return;
     }
     DXGI_SWAP_CHAIN_DESC1 d1 = {};
@@ -230,28 +247,33 @@ void NoteApp(IDXGISwapChain* sc)
         d1.BufferCount = d.BufferCount; d1.SampleDesc = d.SampleDesc; d1.BufferUsage = d.BufferUsage;
         d1.SwapEffect = d.SwapEffect; d1.Flags = d.Flags;
     }
+    bool published = false;
     {
         AppLocked lk;
-        if (g_app) { sc3->Release(); return; }         // another thread won
-        g_app = sc3;                                   // keeps the reference
-        g_appHwnd = d.OutputWindow;
-        g_appDesc = d1;
+        if (!g_app && g_deviceGen == gen && g_device) {
+            g_app = sc3;                               // keeps the reference
+            g_appHwnd = d.OutputWindow;
+            g_appDesc = d1;
+            InterlockedExchangePointer((PVOID volatile*)&g_appFast, sc3);
+            published = true;
+        }
     }
+    if (!published) { sc3->Release(); return; }
     FgLog("hook: app swapchain %p hwnd %p %ux%u fmt %u buffers %u swapEffect %u flags 0x%X windowed %d",
           (void*)sc, (void*)d.OutputWindow, d.BufferDesc.Width, d.BufferDesc.Height, (unsigned)d.BufferDesc.Format,
           d.BufferCount, (unsigned)d.SwapEffect, d.Flags, d.Windowed ? 1 : 0);
 }
 
-// The app chain, by pointer AND by window: a mismatch means the latch is stale - forget it, rediscover.
-bool IsApp(IDXGISwapChain* self)
+// Steady-state Present hot path: one lock-free pointer compare, zero locks and zero GetDesc() COM calls once latched.
+// Window recreation is caught by WM_NCDESTROY (FgWnd.cpp -> FgHookForgetApp).
+bool CheckApp(IDXGISwapChain* self)
 {
-    if (!FgAppIs(self)) return false;
-    DXGI_SWAP_CHAIN_DESC d = {};
-    HWND hwnd; { AppLocked lk; hwnd = g_appHwnd; }
-    if (SUCCEEDED(self->GetDesc(&d)) && d.OutputWindow == hwnd) return true;
-    FgLog("hook: app swapchain %p now on hwnd %p (latched %p) - forgetting", (void*)self, (void*)d.OutputWindow, (void*)hwnd);
-    FgHookForgetApp();
-    return false;
+    IDXGISwapChain3* cur = (IDXGISwapChain3*)InterlockedCompareExchangePointer((PVOID volatile*)&g_appFast, NULL, NULL);
+    if (cur) return self == (IDXGISwapChain*)cur;
+    if (InterlockedCompareExchange(&g_appGaveUp, 0, 0)) return false;
+    NoteApp(self);
+    cur = (IDXGISwapChain3*)InterlockedCompareExchangePointer((PVOID volatile*)&g_appFast, NULL, NULL);
+    return cur != NULL && self == (IDXGISwapChain*)cur;
 }
 
 // Unity's Present flags once the shadow chain carried the frame: sync 0, only ALLOW_TEARING / RESTART kept.
@@ -275,8 +297,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
     Entered e;
     if (t_depth > 1) return Reentered(self, sync, flags, NULL, 0, _ReturnAddress());
     if (flags & kPassThrough) return g_origPresent(self, sync, flags);
-    NoteApp(self);
-    if (!IsApp(self)) return g_origPresent(self, sync, flags);
+    if (!CheckApp(self)) return g_origPresent(self, sync, flags);
     const int fg = FgHostOnPresent(self, sync, flags);
     HRESULT hr = fg == FG_PRESENT_SHADOW ? FwdApp(self, 0, UnityFlags(flags)) : FwdApp(self, sync, flags);
     t_lastHr = hr;
@@ -290,8 +311,7 @@ HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* self, UINT sync, UINT fl
     Entered e;
     if (t_depth > 1) return Reentered(self, sync, flags, pp, 1, _ReturnAddress());
     if (flags & kPassThrough) return g_origPresent1(self, sync, flags, pp);
-    NoteApp(self);
-    if (!IsApp(self)) return g_origPresent1(self, sync, flags, pp);
+    if (!CheckApp((IDXGISwapChain*)self)) return g_origPresent1(self, sync, flags, pp);
     const int fg = FgHostOnPresent((IDXGISwapChain*)self, sync, flags);
     HRESULT hr = fg == FG_PRESENT_SHADOW ? FwdApp1(self, 0, UnityFlags(flags), pp) : FwdApp1(self, sync, flags, pp);
     t_lastHr = hr;
@@ -303,17 +323,25 @@ HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* self, UINT sync, UINT fl
 HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* self, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
 {
     Entered e;
-    if (FgAppIs(self)) {
+    const bool isApp = FgAppIs(self);
+    if (isApp) {
         FgLog("hook: app ResizeBuffers %ux%u count %u fmt %d flags 0x%X", w, h, count, (int)fmt, flags);
         FgHostOnResize(w, h);
-        AppLocked lk;
-        if (w) g_appDesc.Width = w;
-        if (h) g_appDesc.Height = h;
-        if (fmt != DXGI_FORMAT_UNKNOWN) g_appDesc.Format = fmt;
-        if (count) g_appDesc.BufferCount = count;
-        g_appDesc.Flags = flags;
     }
-    return g_origResize(self, count, w, h, fmt, flags);
+    HRESULT hr = g_origResize(self, count, w, h, fmt, flags);
+    // Refresh g_appDesc from DXGI AFTER ResizeBuffers succeeds so 0x0 / UNKNOWN / count=0 resolve to actual dimensions.
+    if (isApp && SUCCEEDED(hr)) {
+        IDXGISwapChain3* sc3 = NULL;
+        if (SUCCEEDED(self->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) && sc3) {
+            DXGI_SWAP_CHAIN_DESC1 d1 = {};
+            if (SUCCEEDED(sc3->GetDesc1(&d1))) {
+                AppLocked lk;
+                if (g_app == sc3) g_appDesc = d1;
+            }
+            sc3->Release();
+        }
+    }
+    return hr;
 }
 
 // Exclusive fullscreen on Unity's chain: our child window / shadow chain cannot live over it, tear down first
@@ -410,18 +438,27 @@ void FgLog(const char* fmt, ...)
 
 bool FgHookInstall(ID3D12CommandQueue* queue)
 {
-    if (g_installed) return true;
     if (!queue) { FgLog("hook: no command queue"); return false; }
-    g_queue = queue;
-    if (FAILED(queue->GetDevice(__uuidof(ID3D12Device), (void**)&g_device)) || !g_device) { FgLog("hook: queue has no device"); return false; }
-    g_device->Release();            // Unity's device outlives the hook; compared, never dereferenced
+    ID3D12Device* dev = NULL;
+    if (FAILED(queue->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) || !dev) { FgLog("hook: queue has no device"); return false; }
+    dev->Release();                 // Unity's device outlives the hook; compared, never dereferenced
+    {
+        AppLocked lk;
+        g_queue = queue;
+        if (g_device != dev) {
+            g_device = dev;
+            ++g_deviceGen;
+            InterlockedExchange(&g_appGaveUp, 0);
+        }
+    }
+    if (g_installed) return true;
 
     g_dummyHwnd = MakeDummyWindow();
     if (!g_dummyHwnd) { FgLog("hook: dummy window failed (%lu)", GetLastError()); return false; }
 
     IDXGIFactory2* factory = NULL;
     HRESULT hr = CreateDXGIFactory2(0, __uuidof(IDXGIFactory2), (void**)&factory);
-    if (FAILED(hr)) { FgLog("hook: CreateDXGIFactory2 0x%08X", (unsigned)hr); return false; }
+    if (FAILED(hr)) { FgLog("hook: CreateDXGIFactory2 0x%08X", (unsigned)hr); DestroyWindow(g_dummyHwnd); g_dummyHwnd = NULL; return false; }
 
     DXGI_SWAP_CHAIN_DESC1 d = {};
     d.Width = 8; d.Height = 8;
@@ -432,7 +469,7 @@ bool FgHookInstall(ID3D12CommandQueue* queue)
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     hr = factory->CreateSwapChainForHwnd(queue, g_dummyHwnd, &d, NULL, NULL, &g_dummy);
     factory->Release();
-    if (FAILED(hr) || !g_dummy) { FgLog("hook: dummy swapchain 0x%08X", (unsigned)hr); return false; }
+    if (FAILED(hr) || !g_dummy) { FgLog("hook: dummy swapchain 0x%08X", (unsigned)hr); DestroyWindow(g_dummyHwnd); g_dummyHwnd = NULL; return false; }
 
     void** vt = *(void***)g_dummy;
     for (int i = 0; i < kSlots; ++i) {
@@ -481,18 +518,41 @@ void FgHookShow(void)
     }
 }
 
+void FgHookResetDevice(void)
+{
+    IDXGISwapChain3* oldApp = NULL;
+    HWND oldHwnd = NULL;
+    IDXGISwapChain1* oldDummy = NULL;
+    {
+        AppLocked lk;
+        oldApp = g_app; oldHwnd = g_appHwnd;
+        g_app = NULL; g_appHwnd = NULL;
+        InterlockedExchangePointer((PVOID volatile*)&g_appFast, NULL);
+        memset(&g_appDesc, 0, sizeof(g_appDesc));
+        g_device = NULL;
+        g_queue = NULL;
+        ++g_deviceGen;
+        InterlockedExchange(&g_appGaveUp, 0);
+        oldDummy = g_dummy;
+        g_dummy = NULL;
+    }
+    if (oldApp) {
+        FgLog("hook: app swapchain %p on hwnd %p forgotten", (void*)oldApp, (void*)oldHwnd);
+        oldApp->Release();
+    }
+    if (oldDummy) oldDummy->Release();
+}
+
 void FgHookRemove(void)
 {
     if (!g_installed) return;
-    void** vt = *(void***)g_dummy;
-    UnpatchSlots(vt, kSlots);
+    if (g_vt) UnpatchSlots(g_vt, kSlots);
     // A hook that entered before the slot was restored may still be running: let it leave before anything it
     // uses goes away (bounded: a Present blocked on vsync returns within a frame).
     for (int i = 0; i < 2000 && g_inHook > 0; ++i) Sleep(1);
     if (g_inHook > 0) FgLog("hook: %ld hook(s) still in flight after 2 s", (long)g_inHook);
-    FgHookForgetApp();
-    g_dummy->Release(); g_dummy = NULL;
-    DestroyWindow(g_dummyHwnd); g_dummyHwnd = NULL;
+    FgHookResetDevice();
+    if (g_dummyHwnd) { DestroyWindow(g_dummyHwnd); g_dummyHwnd = NULL; }
     UnregisterClassW(kDummyClass, GetModuleHandleW(NULL));
     g_installed = 0;
     FgLog("hook: removed");
@@ -506,6 +566,7 @@ void FgHookForgetApp(void)
         AppLocked lk;
         old = g_app; hwnd = g_appHwnd;
         g_app = NULL; g_appHwnd = NULL;
+        InterlockedExchangePointer((PVOID volatile*)&g_appFast, NULL);
         memset(&g_appDesc, 0, sizeof(g_appDesc));
     }
     if (!old) return;
@@ -525,14 +586,11 @@ IDXGISwapChain3* FgAppAcquire(HWND* hwnd, DXGI_SWAP_CHAIN_DESC1* desc)
 
 bool FgAppIs(IDXGISwapChain* sc)
 {
-    AppLocked lk;
-    return sc != NULL && sc == (IDXGISwapChain*)g_app;
+    if (!sc) return false;
+    return sc == (IDXGISwapChain*)InterlockedCompareExchangePointer((PVOID volatile*)&g_appFast, NULL, NULL);
 }
 
-void FgPresentedAdd(int n)
-{
-    for (int i = 0; i < n; ++i) CountPresent();
-}
+void FgPresentedAdd(int n) { CountPresents(n); }
 
-int FgPresentedFps(void) { return (int)g_fps; }
-long long FgPresentCount(void) { return g_total; }
+int FgPresentedFps(void) { return (int)InterlockedCompareExchange(&g_fps, 0, 0); }
+long long FgPresentCount(void) { return (long long)InterlockedCompareExchange64(&g_total, 0, 0); }

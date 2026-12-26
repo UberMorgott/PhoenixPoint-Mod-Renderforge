@@ -37,8 +37,8 @@ $stage  = Join-Path $relDir 'stage'
 # --- Newest NVIDIA NGX runtimes we know of. Update together with refs\ after checking the
 # --- TechPowerUp DLL databases; a mismatch is a WARNING, never a hard failure.
 $NewestKnownNgx = @{
-    'nvngx_dlss.dll'   = '310.9.1.0'
-    'nvngx_dlssg.dll'  = '310.9.1.0'
+    'nvngx_dlss.dll'   = '310.9.16.0'
+    'nvngx_dlssg.dll'  = '310.9.16.0'
 }
 
 function Get-NormalVersion([string] $path) {
@@ -79,7 +79,6 @@ $packs = [ordered]@{
         @{ Src = Join-Path $refs 'Streamline\latest-dll\nvngx_dlssg.dll';          Signer = 'NVIDIA Corporation'; Licence = 'LICENSE-NVIDIA.txt'; Fg = $true }
         @{ Src = Join-Path $refs 'Streamline\bin\x64\sl.interposer.dll';           Signer = 'NVIDIA Corporation'; Licence = 'LICENSE-NVIDIA.txt'; Fg = $true }
         @{ Src = Join-Path $refs 'Streamline\bin\x64\sl.common.dll';               Signer = 'NVIDIA Corporation'; Licence = 'LICENSE-NVIDIA.txt'; Fg = $true }
-        @{ Src = Join-Path $refs 'Streamline\bin\x64\sl.dlss.dll';                 Signer = 'NVIDIA Corporation'; Licence = 'LICENSE-NVIDIA.txt'; Fg = $true }
         @{ Src = Join-Path $refs 'Streamline\bin\x64\sl.dlss_g.dll';               Signer = 'NVIDIA Corporation'; Licence = 'LICENSE-NVIDIA.txt'; Fg = $true }
         @{ Src = Join-Path $refs 'Streamline\bin\x64\sl.reflex.dll';               Signer = 'NVIDIA Corporation'; Licence = 'LICENSE-NVIDIA.txt'; Fg = $true }
         @{ Src = Join-Path $refs 'Streamline\bin\x64\sl.pcl.dll';                  Signer = 'NVIDIA Corporation'; Licence = 'LICENSE-NVIDIA.txt'; Fg = $true }

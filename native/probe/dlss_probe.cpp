@@ -63,8 +63,9 @@ static int RunD3D11(const wchar_t* dllDir, const wchar_t* cwd)
     // Code 8 is the same refusal with the device retained - the post pass is gated separately by --fake=2 below.
     if (init == DLSS_OK_POST_ONLY || init == DLSS_ERR_NOT_AVAILABLE || init == DLSS_ERR_NEEDS_DRIVER) {
         printf("NGX unsupported here (code %d, retained reason %d): DLSS untested on this machine\n", init, Dlss_PostOnlyReason());
-        Dlss_Shutdown(); any->Release(); ctx->Release(); dev->Release();
-        return 3;
+        if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
+        any->Release(); ctx->Release(); dev->Release();
+        return g_failed ? 1 : 3;
     }
     if (init != DLSS_OK) { printf("NGX init not ok, see nvngx.log in %ls\n", cwd); Dlss_Shutdown(); any->Release(); ctx->Release(); dev->Release(); return 1; }
     if (Dlss_Api() != 11) { printf("Dlss_Api()=%d, expected 11\n", Dlss_Api()); return 1; }
@@ -126,7 +127,7 @@ static int RunD3D11(const wchar_t* dllDir, const wchar_t* cwd)
     printf("Release        featureAlive=%d\n", alive);
     if (alive) g_failed = 1;
 
-    Dlss_Shutdown();
+    if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
     color->Release(); depth->Release(); mv->Release(); out->Release(); any->Release();
     ctx->Release(); dev->Release();
     return g_failed ? 1 : 0;
@@ -222,13 +223,18 @@ static int RunPostOnly11(const wchar_t* dllDir, const wchar_t* cwd, int fake)
     const unsigned W = 256, H = 128;
     std::vector<unsigned> src, plain, sharpened, graded;
     FillPattern(src, W, H);
-    ID3D11Texture2D* color = MakeTexInit(dev, W, H, src.data(), D3D11_BIND_SHADER_RESOURCE);
+    ID3D11Texture2D* color = MakeTexInit(dev, W, H, src.data(), D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
     ID3D11Texture2D* out   = MakeTex(dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-    if (g_failed) { Dlss_Shutdown(); if (color) color->Release(); if (out) out->Release(); any->Release(); ctx->Release(); dev->Release(); return 1; }
+    ID3D11RenderTargetView* colorRtv = NULL;
+    if (color && FAILED(dev->CreateRenderTargetView(color, NULL, &colorRtv))) { printf("CreateRenderTargetView(color) failed\n"); g_failed = 1; }
+    if (g_failed) { Dlss_Shutdown(); if (colorRtv) colorRtv->Release(); if (color) color->Release(); if (out) out->Release(); any->Release(); ctx->Release(); dev->Release(); return 1; }
 
     RenderEventAndDataFn evd = (RenderEventAndDataFn)Dlss_GetRenderEventAndDataFunc();
     Dlss_Passthrough(1);
     int c = 0, e = 0, alive = 0;
+
+    // Bind color as an active OM RTV (Unity camera RT state): DispatchSharpen must avoid the D3D11 RTV/SRV hazard and restore OM.
+    ctx->OMSetRenderTargets(1, &colorRtv, NULL);
 
     // 1) Nothing enabled: the passthrough copy must reproduce the upload.
     void* slot = Dlss_GetFrameSlot();
@@ -238,7 +244,7 @@ static int RunPostOnly11(const wchar_t* dllDir, const wchar_t* cwd, int fake)
     Report("PostOnly copy", e);
     if (!ReadBack(dev, ctx, out, W, H, plain)) g_failed = 1;
 
-    // 2) NIS sharpen alone must move the checker edges.
+    // 2) NIS sharpen alone must move the checker edges even while color is bound as RTV.
     slot = Dlss_GetFrameSlot();
     Dlss_SetFrame(slot, color, NULL, NULL, out, 0, 0, 0, 0, 0, 16.6f, W, H, 1.0f, 1.0f, DLSS_LUT_OFF, 0.0f);
     evd(DLSS_EV_EVALUATE, slot);
@@ -255,6 +261,12 @@ static int RunPostOnly11(const wchar_t* dllDir, const wchar_t* cwd, int fake)
     Dlss_Status(&c, &e, &alive);
     Report("PostOnly grade", e);
     if (!ReadBack(dev, ctx, out, W, H, graded)) g_failed = 1;
+
+    ID3D11RenderTargetView* afterRtv = NULL;
+    ctx->OMGetRenderTargets(1, &afterRtv, NULL);
+    if (afterRtv != colorRtv) { printf("PostOnly OM RTV not restored (got %p, expect %p)\n", (void*)afterRtv, (void*)colorRtv); g_failed = 1; }
+    if (afterRtv) afterRtv->Release();
+    ctx->OMSetRenderTargets(0, NULL, NULL);
     ctx->Flush();
 
     size_t copyDiff = DiffCount(plain, src), sharpDiff = DiffCount(sharpened, src);
@@ -269,8 +281,8 @@ static int RunPostOnly11(const wchar_t* dllDir, const wchar_t* cwd, int fake)
         || Dlss_LastError() != 0 || alive != 0) g_failed = 1;
 
     Dlss_Passthrough(0);
-    Dlss_Shutdown();
-    color->Release(); out->Release(); any->Release();
+    if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
+    colorRtv->Release(); color->Release(); out->Release(); any->Release();
     ctx->Release(); dev->Release();
     return g_failed ? 1 : 0;
 }
@@ -331,7 +343,8 @@ static UINT64 UNITY_INTERFACE_API StubExecuteCommandList(ID3D12GraphicsCommandLi
     ID3D12CommandList* lists[1] = { cl };
     g_queue->ExecuteCommandLists(1, lists);
     ++g_fenceValue;
-    g_queue->Signal(g_fence, g_fenceValue);
+    HRESULT hr = g_queue->Signal(g_fence, g_fenceValue);
+    if (FAILED(hr)) { printf("  stub ExecuteCommandList: Signal failed hr=0x%08X\n", (unsigned)hr); g_failed = 1; }
     return g_fenceValue;
 }
 
@@ -355,10 +368,22 @@ static ID3D12Resource* MakeTex12(unsigned w, unsigned h, DXGI_FORMAT fmt, bool u
 
 static void WaitGpu()
 {
-    if (!g_fence || g_fence->GetCompletedValue() >= g_fenceValue) return;
+    if (!g_fence) { printf("WaitGpu: no fence\n"); g_failed = 1; return; }
+    if (g_fence->GetCompletedValue() >= g_fenceValue) return;
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!ev) return;
-    if (SUCCEEDED(g_fence->SetEventOnCompletion(g_fenceValue, ev))) WaitForSingleObject(ev, 5000);
+    if (!ev) { printf("WaitGpu: CreateEventW failed (%lu)\n", GetLastError()); g_failed = 1; return; }
+    HRESULT hr = g_fence->SetEventOnCompletion(g_fenceValue, ev);
+    if (FAILED(hr)) {
+        printf("WaitGpu: SetEventOnCompletion failed hr=0x%08X\n", (unsigned)hr);
+        g_failed = 1;
+    } else {
+        DWORD w = WaitForSingleObject(ev, 5000);
+        if (w != WAIT_OBJECT_0 || g_fence->GetCompletedValue() < g_fenceValue) {
+            printf("WaitGpu: wait=%lu completed=%llu want=%llu\n",
+                   w, (unsigned long long)g_fence->GetCompletedValue(), (unsigned long long)g_fenceValue);
+            g_failed = 1;
+        }
+    }
     CloseHandle(ev);
 }
 
@@ -425,8 +450,9 @@ static int RunD3D12(const wchar_t* dllDir, const wchar_t* cwd)
            init, Dlss_Api(), (unsigned)c, init == DLSS_ERR_INIT_FAILED ? Dlss_ResultString(c) : "");
     if (init == DLSS_OK_POST_ONLY || init == DLSS_ERR_NOT_AVAILABLE || init == DLSS_ERR_NEEDS_DRIVER) {
         printf("NGX unsupported here (code %d, retained reason %d): DLSS D3D12 untested on this machine\n", init, Dlss_PostOnlyReason());
-        Dlss_Shutdown(); any->Release(); g_fence->Release(); g_queue->Release(); g_dev12->Release();
-        return 3;
+        if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
+        any->Release(); g_fence->Release(); g_queue->Release(); g_dev12->Release();
+        return g_failed ? 1 : 3;
     }
     if (init != DLSS_OK) { printf("NGX D3D12 init not ok, see nvngx.log in %ls\n", cwd); Dlss_Shutdown(); any->Release(); g_fence->Release(); g_queue->Release(); g_dev12->Release(); return 1; }
     if (Dlss_Api() != 12) { printf("Dlss_Api()=%d, expected 12\n", Dlss_Api()); return 1; }
@@ -520,7 +546,7 @@ static int RunD3D12(const wchar_t* dllDir, const wchar_t* cwd)
     WaitGpu();
     ev(DLSS_EV_RELEASE);
 
-    Dlss_Shutdown();
+    if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
     WaitGpu();
     CheckStateErrors();
     out2->Release(); outSrgb->Release(); colorSrgb->Release();
@@ -566,7 +592,17 @@ static int RunFsr(const wchar_t* dllDir, const wchar_t* cwd)
     int init = Dlss_Init(any, dllDir, dllDir);
     printf("Dlss_Init      code=%d (0=ok 6=noProviderDll 7=providerUnsupported) provider=%d api=%d\n",
            init, Dlss_Provider(), Dlss_Api());
-    if (init != DLSS_OK) { printf("FSR init not ok: no usable D3D12 upscale provider on this machine\n"); return 3; }   // 3 = provider missing/unsupported, not a code defect
+    if (init == DLSS_ERR_NOT_AVAILABLE || init == DLSS_ERR_NEEDS_DRIVER) {
+        printf("FSR unsupported here (code %d): FSR untested on this machine\n", init);
+        if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
+        any->Release(); g_fence->Release(); g_queue->Release(); g_dev12->Release();
+        return g_failed ? 1 : 3;
+    }
+    if (init != DLSS_OK) {
+        printf("FSR init failed (code %d)\n", init);
+        Dlss_Shutdown(); any->Release(); g_fence->Release(); g_queue->Release(); g_dev12->Release();
+        return 1;
+    }
     if (Dlss_Provider() != DLSS_PROVIDER_FSR) { printf("Dlss_Provider()=%d, expected %d\n", Dlss_Provider(), DLSS_PROVIDER_FSR); return 1; }
 
     unsigned rw = 0, rh = 0, mnw = 0, mnh = 0, mxw = 0, mxh = 0;
@@ -636,7 +672,7 @@ static int RunFsr(const wchar_t* dllDir, const wchar_t* cwd)
     WaitGpu();
     ev(DLSS_EV_RELEASE);
 
-    Dlss_Shutdown();
+    if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
     WaitGpu();
     CheckStateErrors();
     colorSrgb->Release(); outSrgb->Release();
@@ -683,7 +719,17 @@ static int RunXess(const wchar_t* dllDir, const wchar_t* cwd)
     Dlss_ProviderVersion(ver, (int)sizeof(ver));
     printf("Dlss_Init      code=%d (0=ok 2=initFailed 3=notAvailable 4=needsDriver 6=noProviderDll 7=providerUnsupported) provider=%d api=%d version='%s'\n",
            init, Dlss_Provider(), Dlss_Api(), ver);
-    if (init != DLSS_OK) { printf("XeSS init not ok: this GPU/driver cannot run XeSS (needs SM 6.4 + DP4a)\n"); return 3; }   // 3 = unsupported here, not a code defect
+    if (init == DLSS_ERR_NOT_AVAILABLE || init == DLSS_ERR_NEEDS_DRIVER) {
+        printf("XeSS unsupported here (code %d): XeSS untested on this machine\n", init);
+        if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
+        any->Release(); g_fence->Release(); g_queue->Release(); g_dev12->Release();
+        return g_failed ? 1 : 3;
+    }
+    if (init != DLSS_OK) {
+        printf("XeSS init failed (code %d)\n", init);
+        Dlss_Shutdown(); any->Release(); g_fence->Release(); g_queue->Release(); g_dev12->Release();
+        return 1;
+    }
     if (Dlss_Provider() != DLSS_PROVIDER_XESS) { printf("Dlss_Provider()=%d, expected %d\n", Dlss_Provider(), DLSS_PROVIDER_XESS); return 1; }
     if (!ver[0]) { printf("provider version empty\n"); g_failed = 1; }
 
@@ -787,7 +833,7 @@ static int RunXess(const wchar_t* dllDir, const wchar_t* cwd)
     ev(DLSS_EV_RELEASE);
     if (Dlss_LastError() != 0) { printf("FP16 HDR run: lastError=%d\n", Dlss_LastError()); g_failed = 1; }
 
-    Dlss_Shutdown();
+    if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
     WaitGpu();
     CheckStateErrors();
     colorSrgb->Release(); colorHalf->Release(); outHalf->Release();

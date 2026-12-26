@@ -1,4 +1,4 @@
-// FgFsr.cpp - AMD FidelityFX frame generation (SDK 2.3) as an IFgProvider, D3D12 only.
+// FgFsr.cpp - AMD FidelityFX frame generation (SDK 2.4) as an IFgProvider, D3D12 only.
 //
 // The SDK's own frame-interpolation SWAPCHAIN, created with ffxCreateContextDescFrameGenerationSwapChainForHwndDX12
 // (ffx_api_framegeneration_dx12.h:52) on the host's child HWND (FgWnd.cpp) - the one window in this process where
@@ -14,7 +14,7 @@
 // hud-less frame at output res, all resting in COMMON; passed with FFX_API_RESOURCE_STATE_COMMON so the ffx DX12
 // backend barriers them itself and restores COMMON (ffx_dx12.cpp:625 maps it 1:1). Unity RTs are never touched.
 //
-// Model: the ANALYTICAL 3.1.x provider is pinned through ffxOverrideVersion. The ML 4.0.1 model in the same DLL
+// Model: the ANALYTICAL 3.1.x provider is pinned through ffxOverrideVersion. The ML 4.0.2 model in the same DLL
 // needs RDNA4 (frame-interpolation-ml.md:75) and would otherwise be the loader's silent pick.
 #include "Fg.h"
 #include "RenderforgeNative.h"
@@ -32,7 +32,7 @@
 namespace {
 
 // RENDERFORGE_FG_DEBUG=1: FidelityFX's own input validation (FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING +
-// ffxConfigureDescGlobalDebug1, frame-interpolation-api.md "Debug Checker") into renderforge_fg.log. Needs no focus.
+// ffxConfigureDescGlobalDebug, frame-interpolation-api.md "Debug Checker") into renderforge_fg.log. Needs no focus.
 bool FsrDebug()
 {
     static int on = -1;
@@ -157,8 +157,8 @@ struct ProviderFsr : IFgProvider
 
     int Create(const FgSetup& s, IDXGISwapChain4** out)
     {
-        fn = FfxLoad(s.dllDir);
-        if (!fn) { FgLog("fsr: AMD DLLs not loadable from the mod folder"); return FG_ERR_NO_PROVIDER; }
+        fn = FfxLoadFrameGen(s.dllDir);
+        if (!fn) { FgLog("fsr: AMD FG DLLs not loadable from the mod folder"); return FG_ERR_NO_PROVIDER; }
         // One interpolated frame per rendered frame is all this SDK does (Caps): a 3x/4x chain would silently run 2x
         // (measured: multiplier=3 live, ratio 1.96-2.04) - refuse like FgXess.cpp so the picker greys 3x/4x.
         if (s.multiplier > 2) { FgLog("fsr: %ux asked, 2x supported", s.multiplier); return FG_ERR_UNSUPPORTED_MULTIPLIER; }
@@ -189,8 +189,9 @@ struct ProviderFsr : IFgProvider
         if (rc != FFX_API_RETURN_OK) { FgLog("fsr: FG context %u", rc); fgCtx = NULL; return Fail(FG_ERR_PROVIDER_FAILED); }
         QueryVersion(&fgCtx, version, sizeof(version));
         if (FsrDebug()) {
-            ffxConfigureDescGlobalDebug1 dbg = {};
-            dbg.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
+            ffxConfigureDescGlobalDebug dbg = {};
+            dbg.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
+            dbg.effectId = FFX_API_EFFECT_ID_FRAMEGENERATION;
             dbg.fpMessage = &FsrDebugMessage;
             dbg.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
             FgLog("fsr: debug checker on (configure %u)", (unsigned)fn->Configure(&fgCtx, &dbg.header));

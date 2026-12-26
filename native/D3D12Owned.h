@@ -59,19 +59,33 @@ struct OwnedSet12
     ID3D12Resource* out;
     unsigned w, h, outW, outH;
     DXGI_FORMAT fmt, outFmt;
+    ID3D12Resource* lastUnityColor;
+    ID3D12Resource* lastUnityOut;
+    bool lastSrgbIn;
+    UINT64 serial;                  // globally unique per allocation; lets SharpenPass12 cache SRV/UAV safely
 
     OwnedSet12() { Zero(); }
-    void Zero() { color = depth = mv = out = NULL; w = h = outW = outH = 0; fmt = outFmt = DXGI_FORMAT_UNKNOWN; }
-
-    static void Barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+    void Zero()
     {
-        if (!res || from == to) return;
+        color = depth = mv = out = NULL; w = h = outW = outH = 0; fmt = outFmt = DXGI_FORMAT_UNKNOWN;
+        lastUnityColor = lastUnityOut = NULL; lastSrgbIn = false; serial = 0;
+    }
+
+    static D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+    {
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = res;
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         b.Transition.StateBefore = from;
         b.Transition.StateAfter = to;
+        return b;
+    }
+
+    static void Barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+    {
+        if (!res || from == to) return;
+        D3D12_RESOURCE_BARRIER b = Transition(res, from, to);
         cl->ResourceBarrier(1, &b);
     }
 
@@ -116,10 +130,14 @@ struct OwnedSet12
     bool Ensure(ID3D12Device* dev, D3D12Ring& ring, ID3D12Resource* unityColor, ID3D12Resource* unityOut,
                 bool srgbIn = false)
     {
+        if (color && lastUnityColor == unityColor && lastUnityOut == unityOut && lastSrgbIn == srgbIn) return true;
         D3D12_RESOURCE_DESC cd = unityColor->GetDesc(), od = unityOut->GetDesc();
         DXGI_FORMAT cf = Typed(cd.Format, srgbIn), of = Typed(od.Format);
         unsigned cw = (unsigned)cd.Width, ch = cd.Height, ow = (unsigned)od.Width, oh = od.Height;
-        if (color && fmt == cf && outFmt == of && w == cw && h == ch && outW == ow && outH == oh) return true;
+        if (color && fmt == cf && outFmt == of && w == cw && h == ch && outW == ow && outH == oh) {
+            lastUnityColor = unityColor; lastUnityOut = unityOut; lastSrgbIn = srgbIn;
+            return true;
+        }
         if (color && !ring.WaitIdle()) return false;
         Release();
         fmt = cf; outFmt = of; w = cw; h = ch; outW = ow; outH = oh;
@@ -128,6 +146,9 @@ struct OwnedSet12
         mv    = Make(dev, cw, ch, DXGI_FORMAT_R16G16_FLOAT, false, L"Renderforge mvIn");
         out   = Make(dev, ow, oh, of, true, L"Renderforge out");
         if (!color || !depth || !mv || !out) { Release(); return false; }
+        static volatile LONG64 s_nextSerial = 0;
+        serial = (UINT64)InterlockedIncrement64(&s_nextSerial);
+        lastUnityColor = unityColor; lastUnityOut = unityOut; lastSrgbIn = srgbIn;
         return true;
     }
 
@@ -163,35 +184,66 @@ struct OwnedSet12
     }
 
     // Unity RTs -> owned inputs, then the inputs and the output into the SDK states.
+    // Batched barriers let all three CopyResource calls overlap on the GPU instead of serializing 3x.
     void Enter(ID3D12GraphicsCommandList* cl, ID3D12Resource* uColor, ID3D12Resource* uDepth, ID3D12Resource* uMv)
     {
-        CopyFromUnity(cl, color, kInSdk, uColor, kUnityColor);
-        CopyFromUnity(cl, depth, kInSdk, uDepth, kUnityDepth);
-        CopyFromUnity(cl, mv,    kInSdk, uMv,    kUnityMv);
-        Barrier(cl, out, D3D12_RESOURCE_STATE_COMMON, kOutSdk);
+        D3D12_RESOURCE_BARRIER pre[6] = {
+            Transition(uColor, kUnityColor, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Transition(color,  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            Transition(uDepth, kUnityDepth, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Transition(depth,  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            Transition(uMv,    kUnityMv,    D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Transition(mv,     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        cl->ResourceBarrier(6, pre);
+        cl->CopyResource(color, uColor);
+        cl->CopyResource(depth, uDepth);
+        cl->CopyResource(mv,    uMv);
+        D3D12_RESOURCE_BARRIER post[7] = {
+            Transition(uColor, D3D12_RESOURCE_STATE_COPY_SOURCE, kUnityColor),
+            Transition(color,  D3D12_RESOURCE_STATE_COPY_DEST,   kInSdk),
+            Transition(uDepth, D3D12_RESOURCE_STATE_COPY_SOURCE, kUnityDepth),
+            Transition(depth,  D3D12_RESOURCE_STATE_COPY_DEST,   kInSdk),
+            Transition(uMv,    D3D12_RESOURCE_STATE_COPY_SOURCE, kUnityMv),
+            Transition(mv,     D3D12_RESOURCE_STATE_COPY_DEST,   kInSdk),
+            Transition(out,    D3D12_RESOURCE_STATE_COMMON,      kOutSdk),
+        };
+        cl->ResourceBarrier(7, post);
     }
 
     // Inputs back to COMMON; owned output -> Unity's outRT (put back into its pre-state), out back to COMMON.
     // Starts from the SDK states (NGX and ffx restore them, XeSS never changes them).
     void Leave(ID3D12GraphicsCommandList* cl, ID3D12Resource* uOut)
     {
-        Barrier(cl, color, kInSdk, D3D12_RESOURCE_STATE_COMMON);
-        Barrier(cl, depth, kInSdk, D3D12_RESOURCE_STATE_COMMON);
-        Barrier(cl, mv,    kInSdk, D3D12_RESOURCE_STATE_COMMON);
-        Barrier(cl, out, kOutSdk, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(cl, uOut, kUnityOut, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER pre[5] = {
+            Transition(color, kInSdk,    D3D12_RESOURCE_STATE_COMMON),
+            Transition(depth, kInSdk,    D3D12_RESOURCE_STATE_COMMON),
+            Transition(mv,    kInSdk,    D3D12_RESOURCE_STATE_COMMON),
+            Transition(out,   kOutSdk,   D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Transition(uOut,  kUnityOut, D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        cl->ResourceBarrier(5, pre);
         cl->CopyResource(uOut, out);
-        Barrier(cl, uOut, D3D12_RESOURCE_STATE_COPY_DEST, kUnityOut);
-        Barrier(cl, out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        D3D12_RESOURCE_BARRIER post[2] = {
+            Transition(uOut, D3D12_RESOURCE_STATE_COPY_DEST,   kUnityOut),
+            Transition(out,  D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+        };
+        cl->ResourceBarrier(2, post);
     }
 
     // Passthrough (DebugView): Unity colorRT -> Unity outRT directly, same-size, both put back.
     static void Passthrough(ID3D12GraphicsCommandList* cl, ID3D12Resource* uColor, ID3D12Resource* uOut)
     {
-        Barrier(cl, uColor, kUnityColor, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(cl, uOut, kUnityOut, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER pre[2] = {
+            Transition(uColor, kUnityColor, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Transition(uOut,   kUnityOut,   D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        cl->ResourceBarrier(2, pre);
         cl->CopyResource(uOut, uColor);
-        Barrier(cl, uColor, D3D12_RESOURCE_STATE_COPY_SOURCE, kUnityColor);
-        Barrier(cl, uOut, D3D12_RESOURCE_STATE_COPY_DEST, kUnityOut);
+        D3D12_RESOURCE_BARRIER post[2] = {
+            Transition(uColor, D3D12_RESOURCE_STATE_COPY_SOURCE, kUnityColor),
+            Transition(uOut,   D3D12_RESOURCE_STATE_COPY_DEST,   kUnityOut),
+        };
+        cl->ResourceBarrier(2, post);
     }
 };

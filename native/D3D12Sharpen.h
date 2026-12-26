@@ -11,7 +11,6 @@
 #pragma once
 
 #include <d3d12.h>
-#include <d3dcompiler.h>
 #include "Device.h"
 #include "RenderforgeNative.h"
 #include "D3D12Ring.h"
@@ -33,20 +32,26 @@ struct SharpenPass12
     ID3D12Resource* target;         // the upscaler's output when the pass runs; ours, created UNORDERED_ACCESS
     unsigned targetW, targetH;
     DXGI_FORMAT targetFmt;
+    UINT64 targetOutSerial;         // OwnedSet12::serial that target was validated against (skips per-frame GetDesc)
     bool psoHdr;                    // the PSO was compiled with NIS_HDR_MODE linear (FP16 output, D3D12HalfColor)
     bool psoGrade;                  // analytic RCAS + color-grade PSO instead of NIS sharpen-only
     int psoKind;                    // DLSS_SHARPEN_* of `pso`: constant layout + thread-group footprint
     bool shared;                    // rootSig + descHeap + cb are built (EnsureShared)
     ID3D12Resource* logged;         // RENDERFORGE_D3D12_DEBUG: output whose pass was already logged
+    struct SlotDesc { ID3D12Resource* srv; ID3D12Resource* uav; DXGI_FORMAT fmt; UINT64 outSerial; };
+    SlotDesc slotDesc[D3D12Ring::kRing];
 
     SharpenPass12() { Zero(); }
+
+    void InvalidateDescriptors() { memset(slotDesc, 0, sizeof(slotDesc)); }
 
     void Zero()
     {
         device = NULL; owner = NULL;
         rootSig = NULL; psos[0][0] = psos[0][1] = psos[1][0] = psos[1][1] = NULL; pso = NULL; psoKind = 0; shared = false; descHeap = NULL; descSize = 0; cb = NULL; cbCpu = NULL;
-        target = NULL; targetW = targetH = 0; targetFmt = DXGI_FORMAT_UNKNOWN; psoHdr = false; psoGrade = false;
+        target = NULL; targetW = targetH = 0; targetFmt = DXGI_FORMAT_UNKNOWN; targetOutSerial = 0; psoHdr = false; psoGrade = false;
         logged = NULL;
+        InvalidateDescriptors();
     }
 
     void Attach(ID3D12Device* dev, IDevice* own) { device = dev; owner = own; }
@@ -168,9 +173,11 @@ struct SharpenPass12
 
     // Our own upscaler target, one per output size/format. Returns false (and disables the pass) when it cannot be
     // made, in which case the caller lets the upscaler write Unity's RT directly and simply skips sharpening.
-    bool TargetEnsure(ID3D12Resource* output, D3D12Ring& ring, bool colorGrade = false)
+    bool TargetEnsure(ID3D12Resource* output, D3D12Ring& ring, bool colorGrade = false, UINT64 outSerial = 0)
     {
         if (owner->sharpenDead || !output || !device) return false;
+        if (outSerial && target && targetOutSerial == outSerial)
+            return Ensure(SharpenIsHdr(targetFmt), colorGrade);
 
         D3D12_RESOURCE_DESC od = output->GetDesc();
         // CreateUnorderedAccessView is void: a UAV on a resource without this flag is a debug-layer error
@@ -179,13 +186,14 @@ struct SharpenPass12
         unsigned w = (unsigned)od.Width, h = od.Height;
         bool hdr = SharpenIsHdr(od.Format);
         bool sameTarget = target && targetW == w && targetH == h && targetFmt == od.Format;
-        if (sameTarget) return Ensure(hdr, colorGrade);   // a variant switch: resident PSOs, no GPU wait
+        if (sameTarget) { targetOutSerial = outSerial; return Ensure(hdr, colorGrade); }   // resident PSOs, no GPU wait
 
         // The target is referenced by prior ring slots and must stay alive until their fences retire.
         // A timeout leaves the old target alive; callers skip the post pass for this frame.
         if (target && !ring.WaitIdle()) return false;
         if (!Ensure(hdr, colorGrade)) return false;
         if (target) { target->Release(); target = NULL; }
+        InvalidateDescriptors();
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC td = od;
@@ -193,17 +201,18 @@ struct SharpenPass12
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL, IID_PPV_ARGS(&target)))) { Fail(); return false; }
         target->SetName(L"Renderforge post target");
-        targetW = w; targetH = h; targetFmt = od.Format;
+        targetW = w; targetH = h; targetFmt = od.Format; targetOutSerial = outSerial;
         RfDbg::Log("SharpenTarget: %ux%u fmt=%d created", w, h, (int)od.Format);
         return true;
     }
 
     // Runs on the SAME command list as the upscale, immediately after it: reads `target` (which the upscaler has
     // just written) and writes Unity's RT. Upscalers clobber the command-list state, so everything is re-bound.
-    // `slot` is the ring index being recorded into.
+    // `slot` is the ring index being recorded into. When `targetInSrv` is true (RunPassthrough), caller already
+    // transitioned `target` to NON_PIXEL_SHADER_RESOURCE; when `restoreTarget` is false, caller batches its return.
     void Run(ID3D12GraphicsCommandList* cl, ID3D12Resource* output, float sharpness,
              int lutPreset, float lutStrength, int slot, const SceneStyleParams& style, int colorVision,
-             const GradeParams& adjust)
+             const GradeParams& adjust, UINT64 outSerial = 0, bool targetInSrv = false, bool restoreTarget = true)
     {
         unsigned w = targetW, h = targetH;
         DXGI_FORMAT viewFmt = SharpenViewFormat(targetFmt);
@@ -216,26 +225,31 @@ struct SharpenPass12
         FillSharpenConstants(cbCpu + 256 * (size_t)slot, psoKind, sharpness, w, h,
                              lutPreset, lutStrength, psoHdr, style, colorVision, adjust);
 
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = descHeap->GetCPUDescriptorHandleForHeapStart();
         D3D12_GPU_DESCRIPTOR_HANDLE gpu = descHeap->GetGPUDescriptorHandleForHeapStart();
-        cpu.ptr += (SIZE_T)(2 * slot) * descSize;
         gpu.ptr += (UINT64)(2 * slot) * descSize;
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
-        sv.Format = viewFmt;
-        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sv.Texture2D.MipLevels = 1;
-        device->CreateShaderResourceView(target, &sv, cpu);
-
-        D3D12_CPU_DESCRIPTOR_HANDLE cpuUav = cpu; cpuUav.ptr += descSize;
         D3D12_GPU_DESCRIPTOR_HANDLE gpuUav = gpu; gpuUav.ptr += descSize;
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
-        uv.Format = viewFmt;
-        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device->CreateUnorderedAccessView(output, NULL, &uv, cpuUav);
 
-        Barrier(cl, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        SlotDesc& sd = slotDesc[slot];
+        if (!outSerial || sd.srv != target || sd.uav != output || sd.fmt != viewFmt || sd.outSerial != outSerial) {
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = descHeap->GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += (SIZE_T)(2 * slot) * descSize;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+            sv.Format = viewFmt;
+            sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sv.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(target, &sv, cpu);
+
+            D3D12_CPU_DESCRIPTOR_HANDLE cpuUav = cpu; cpuUav.ptr += descSize;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+            uv.Format = viewFmt;
+            uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(output, NULL, &uv, cpuUav);
+            sd.srv = target; sd.uav = output; sd.fmt = viewFmt; sd.outSerial = outSerial;
+        }
+
+        if (!targetInSrv)
+            Barrier(cl, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
         ID3D12DescriptorHeap* heaps[1] = { descHeap };
         cl->SetDescriptorHeaps(1, heaps);
@@ -248,7 +262,8 @@ struct SharpenPass12
         cl->Dispatch((w + g - 1) / g, (h + g - 1) / g, 1);
 
         // target goes back to the state it was created in, so every list starts from the same known state.
-        Barrier(cl, target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (restoreTarget)
+            Barrier(cl, target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
     // Full-resolution passthrough with a post effect: copy Unity color into our target, run the same post shader
@@ -260,21 +275,38 @@ struct SharpenPass12
     {
         bool grade = PostShaderEnabled(lutPreset, lutStrength, style, colorVision, adjust);
         if (!owned.Ensure(device, ring, color, output, srgbViews)
-            || !TargetEnsure(owned.out, ring, grade)) return false;
+            || !TargetEnsure(owned.out, ring, grade, owned.serial)) return false;
 
-        Barrier(cl, color, OwnedSet12::kUnityColor, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(cl, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b1[2] = {
+            OwnedSet12::Transition(color,  OwnedSet12::kUnityColor, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            OwnedSet12::Transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        cl->ResourceBarrier(2, b1);
         cl->CopyResource(target, color);
-        Barrier(cl, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Barrier(cl, color, D3D12_RESOURCE_STATE_COPY_SOURCE, OwnedSet12::kUnityColor);
 
-        Barrier(cl, owned.out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Run(cl, owned.out, sharpness, lutPreset, lutStrength, slot, style, colorVision, adjust);
-        Barrier(cl, owned.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(cl, output, OwnedSet12::kUnityOut, D3D12_RESOURCE_STATE_COPY_DEST);
+        // Transition target directly COPY_DEST -> SRV (skipping the redundant UAV hop) together with color & owned.out.
+        D3D12_RESOURCE_BARRIER b2[3] = {
+            OwnedSet12::Transition(color,     D3D12_RESOURCE_STATE_COPY_SOURCE, OwnedSet12::kUnityColor),
+            OwnedSet12::Transition(target,    D3D12_RESOURCE_STATE_COPY_DEST,   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            OwnedSet12::Transition(owned.out, D3D12_RESOURCE_STATE_COMMON,      D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        };
+        cl->ResourceBarrier(3, b2);
+
+        Run(cl, owned.out, sharpness, lutPreset, lutStrength, slot, style, colorVision, adjust, owned.serial, true, false);
+
+        D3D12_RESOURCE_BARRIER b3[3] = {
+            OwnedSet12::Transition(target,    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            OwnedSet12::Transition(owned.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_COPY_SOURCE),
+            OwnedSet12::Transition(output,    OwnedSet12::kUnityOut,                          D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        cl->ResourceBarrier(3, b3);
         cl->CopyResource(output, owned.out);
-        Barrier(cl, output, D3D12_RESOURCE_STATE_COPY_DEST, OwnedSet12::kUnityOut);
-        Barrier(cl, owned.out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+        D3D12_RESOURCE_BARRIER b4[2] = {
+            OwnedSet12::Transition(output,    D3D12_RESOURCE_STATE_COPY_DEST,   OwnedSet12::kUnityOut),
+            OwnedSet12::Transition(owned.out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+        };
+        cl->ResourceBarrier(2, b4);
         return true;
     }
 

@@ -1,4 +1,4 @@
-// Fsr12.cpp - AMD FSR Super Resolution (FidelityFX SDK 2.3 ffx-api) as an IDevice provider, D3D12 only.
+// Fsr12.cpp - AMD FSR Super Resolution (FidelityFX SDK 2.4 ffx-api) as an IDevice provider, D3D12 only.
 //
 // Submission is identical to Device12: ffxDispatch records into our own DIRECT command list, which goes to
 // Unity through IUnityGraphicsD3D12v5::ExecuteCommandList. The resources are the shim's own (D3D12Owned.h):
@@ -7,7 +7,7 @@
 // resource to the state named in FfxApiResource at the end of the dispatch (ffx_dx12.cpp:2413-2426).
 //
 // Version: no ffxOverrideVersion is used. The upscaler DLL picks the newest provider the GPU supports
-// (4.1.1 needs an AMD RX 7000/9000-class GPU, super-resolution-ml.md:325; everything else lands on 3.1.5),
+// (4.1.2 needs an AMD RX 6000/7000/9000-class GPU or Ryzen AI APU; everything else lands on 3.1.6),
 // and ffxQueryGetProviderVersion tells us which one we actually got.
 #include "Device.h"
 #include "RenderforgeNative.h"
@@ -78,9 +78,11 @@ struct Fsr12 : IDevice
     SharpenPass12 post;                        // analytic color grade after FSR's built-in RCAS
     const ffxFunctions* ffx;
     ffxContext context;
+    RfAtomic<int> contextAlive;
     unsigned outW, outH;                       // upscaleSize of the live context
     bool srgbViews;                            // DLSS_F_SRGB_VIEWS of the live context -> owned.Ensure (D3D12Owned.h Typed)
     float jitterSignX, jitterSignY;            // applied to fp.jitter in Evaluate; RENDERFORGE_FSR_JITTER_SIGN overrides
+    SRWLOCK versionLock;                       // guards `version` between render-thread Create/Destroy and main-thread ProviderVersion
     char version[64];                         // provider version name, copied out of ffx global memory at once
     wchar_t dllDir[MAX_PATH];
 
@@ -89,11 +91,11 @@ struct Fsr12 : IDevice
     struct ffxCreateContextDescUpscaleVersion descVersion;
     struct ffxCreateBackendDX12Desc           descBackend;
 
-    Fsr12() { Zero(); }
+    Fsr12() { InitializeSRWLock(&versionLock); Zero(); }
 
     void Zero()
     {
-        device = NULL; ffx = NULL; context = NULL;
+        device = NULL; ffx = NULL; context = NULL; contextAlive = 0;
         outW = outH = 0; version[0] = 0; dllDir[0] = 0; srgbViews = false;
         jitterSignX = 1.0f; jitterSignY = 1.0f;    // see Evaluate: FSR wants J = (+fp.jitterX, +fp.jitterY), like NGX
         memset(&descUpscale, 0, sizeof(descUpscale));
@@ -105,17 +107,20 @@ struct Fsr12 : IDevice
         lastCreate = (NVSDK_NGX_Result)0; lastEval = (NVSDK_NGX_Result)0; lastError = 0; initCode = 0;
         sharpener = DLSS_SHARPEN_NONE;   // becomes RCAS per Evaluate when sharpness > 0; post may also grade
         sharpenDead = 0;
+        dbgLogged = NULL;
     }
 
     int Api() const override { return 12; }
-    bool FeatureAlive() const override { return context != NULL; }
+    bool FeatureAlive() const override { return contextAlive.load() != 0; }
     const OwnedSet12* Owned12() const override { return &owned; }
     const D3D12Ring* Ring12() const override { return &ring; }
 
     int ProviderVersion(char* buf, int cap) override
     {
         if (!buf || cap <= 0) return 0;
+        AcquireSRWLockShared(&versionLock);
         strncpy_s(buf, (size_t)cap, version, _TRUNCATE);
+        ReleaseSRWLockShared(&versionLock);
         return (int)strlen(buf);
     }
 
@@ -145,15 +150,14 @@ struct Fsr12 : IDevice
         if (FAILED(hr) || !device) return DLSS_ERR_NO_DEVICE;
 
         if (!g_unityD3D12) { device->Release(); device = NULL; return DLSS_ERR_NO_UNITY_IFACE; }
-        ring.Attach(device);
-        post.Attach(device, this);
+        // Load vendor DLL BEFORE attaching ring/post so missing DLL never leaks fence/qheap/qbuf or leaves dangling device pointers.
+        if (inDllDir) wcsncpy_s(dllDir, inDllDir, _TRUNCATE);
+        ffx = FfxLoad(dllDir);
+        if (!ffx) { device->Release(); device = NULL; return DLSS_ERR_NO_PROVIDER_DLL; }
+
         RfDbg::Attach(device);
         ReadJitterSign("RENDERFORGE_FSR_JITTER_SIGN", &jitterSignX, &jitterSignY);
         RfDbg::Log("FSR: jitterSign=%d,%d", (int)jitterSignX, (int)jitterSignY);
-
-        if (inDllDir) wcsncpy_s(dllDir, inDllDir, _TRUNCATE);
-        ffx = FfxLoad(dllDir);
-        if (!ffx) { device->Release(); device = NULL; ring.Zero(); return DLSS_ERR_NO_PROVIDER_DLL; }
 
         // Prove a provider exists for this device before claiming availability: count the upscale versions.
         uint64_t count = 0;
@@ -167,6 +171,8 @@ struct Fsr12 : IDevice
             lastCreate = Map(rc); lastError = DLSS_ERR_FFX;
             return initCode = DLSS_ERR_NOT_AVAILABLE;
         }
+        ring.Attach(device);
+        post.Attach(device, this);
         return initCode = DLSS_OK;
     }
 
@@ -204,10 +210,14 @@ struct Fsr12 : IDevice
     {
         if (!BeginDestroy()) return false;
         if (!ring.WaitIdle(0) && !ring.Removed()) { EndDestroy(); return false; }
+        contextAlive = 0;
         if (context && ffx->DestroyContext(&context, NULL) != FFX_API_RETURN_OK) { EndDestroy(); return false; }
         context = NULL;
+        AcquireSRWLockExclusive(&versionLock);
         version[0] = 0;
+        ReleaseSRWLockExclusive(&versionLock);
         owned.Release();                       // idle above; the next Create's first dispatch re-creates the set
+        post.InvalidateDescriptors();
         EndDestroy();
         return true;
     }
@@ -242,7 +252,7 @@ struct Fsr12 : IDevice
 
         ffxReturnCode_t rc = ffx->CreateContext(&context, &descUpscale.header, NULL);
         lastCreate = Map(rc);
-        if (rc != FFX_API_RETURN_OK) { context = NULL; lastError = DLSS_ERR_FFX; return; }
+        if (rc != FFX_API_RETURN_OK) { context = NULL; contextAlive = 0; lastError = DLSS_ERR_FFX; return; }
         outW = cp.outW; outH = cp.outH;
         srgbViews = cp.SrgbViews();
 
@@ -250,10 +260,13 @@ struct Fsr12 : IDevice
         // overwrite it (ffx-api.md:243), so copy it now.
         struct ffxQueryGetProviderVersion pv = {};
         pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        AcquireSRWLockExclusive(&versionLock);
         if (ffx->Query(&context, &pv.header) == FFX_API_RETURN_OK && pv.versionName)
             strncpy_s(version, pv.versionName, _TRUNCATE);
         else
             version[0] = 0;
+        ReleaseSRWLockExclusive(&versionLock);
+        contextAlive = 1;
     }
 
     static bool SameSize(ID3D12Resource* a, ID3D12Resource* b)
@@ -295,7 +308,7 @@ struct Fsr12 : IDevice
             lastEval = NVSDK_NGX_Result_FAIL_OutOfGPUMemory; lastError = (int)lastEval;
         } else {
             bool grade = PostShaderEnabled(fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade);
-            bool doPost = grade && post.TargetEnsure(owned.out, ring, true);
+            bool doPost = grade && post.TargetEnsure(owned.out, ring, true, owned.serial);
             struct ffxDispatchDescUpscale d = {};
             d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
             d.commandList = cl;
@@ -348,7 +361,7 @@ struct Fsr12 : IDevice
             ffxReturnCode_t rc = ffx->Dispatch(&context, &d.header);
             lastEval = Map(rc);
             if (rc != FFX_API_RETURN_OK) lastError = DLSS_ERR_FFX;
-            else if (doPost) post.Run(cl, owned.out, 0.0f, fp.lutPreset, fp.lutStrength, ring.ringIdx, fp.style, fp.colorVision, fp.grade);
+            else if (doPost) post.Run(cl, owned.out, 0.0f, fp.lutPreset, fp.lutStrength, ring.ringIdx, fp.style, fp.colorVision, fp.grade, owned.serial);
             ring.Stamp(2);
             owned.Leave(cl, output);
         }
@@ -374,6 +387,7 @@ struct Fsr12 : IDevice
         if (!DestroyContext() || !ring.Release()) return false;
         owned.Release();
         post.Release();
+        RfDbg::Detach();
         if (device) { device->Release(); device = NULL; }
         Zero();                 // the loaded AMD modules stay resident; FfxLoad is idempotent by design
         return true;

@@ -4,10 +4,38 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include "nvsdk_ngx.h"
 #include "RenderforgeNative.h"
 #include "SceneStyle.h"
 #include "Grade.h"
+
+#ifndef RF_ATOMIC_DEFINED
+#define RF_ATOMIC_DEFINED
+// Acquire/release atomic scalar that keeps implicit reads/writes compatible with RenderforgeNative.cpp while
+// preventing ternary-operator ambiguity (explicit constructor). Compiles to plain loads/stores on x86-64.
+template <typename T>
+struct RfAtomic
+{
+    std::atomic<T> v;
+    RfAtomic() noexcept : v{} {}
+    explicit RfAtomic(T x) noexcept : v(x) {}
+    RfAtomic(const RfAtomic&) = delete;
+    RfAtomic& operator=(const RfAtomic&) = delete;
+    T load() const noexcept { return v.load(std::memory_order_acquire); }
+    void store(T x) noexcept { v.store(x, std::memory_order_release); }
+    operator T() const noexcept { return load(); }
+    T operator=(T x) noexcept { store(x); return x; }
+};
+#endif
+
+// Opt-in NGX disk logging (RENDERFORGE_NGX_LOG=1). Default OFF eliminates nvsdk_ngx.log startup disk I/O.
+inline NVSDK_NGX_Logging_Level RfNgxLogLevel()
+{
+    char v[8] = {};
+    DWORD n = GetEnvironmentVariableA("RENDERFORGE_NGX_LOG", v, sizeof(v));
+    return (n > 0 && v[0] == '1') ? NVSDK_NGX_LOGGING_LEVEL_ON : NVSDK_NGX_LOGGING_LEVEL_OFF;
+}
 
 // NGX project identity, defined in RenderforgeNative.cpp, used by both backends.
 extern const char kProjectId[];
@@ -55,12 +83,12 @@ struct D3D12Ring;    // D3D12Ring.h: the backend's command-list ring, which also
 
 struct IDevice
 {
-    NVSDK_NGX_Result lastCreate;
-    NVSDK_NGX_Result lastEval;
-    int lastError;      // NVSDK_NGX_Result, or one of the DLSS_ERR_* negatives
-    int sharpener;      // DLSS_SHARPEN_*
-    int sharpenDead;    // sharpen setup failed once -> pass skipped for good
-    int initCode;       // DLSS_OK / DLSS_ERR_* of the first NGX init; Init() replays it once NGX is up
+    RfAtomic<NVSDK_NGX_Result> lastCreate;
+    RfAtomic<NVSDK_NGX_Result> lastEval;
+    RfAtomic<int> lastError;      // NVSDK_NGX_Result, or one of the DLSS_ERR_* negatives
+    RfAtomic<int> sharpener;      // DLSS_SHARPEN_*
+    RfAtomic<int> sharpenDead;    // sharpen setup failed once -> pass skipped for good
+    int initCode;                 // DLSS_OK / DLSS_ERR_* of the first NGX init; Init() replays it once NGX is up
     // Feature/context teardown runs on the render thread (DLSS_EV_RELEASE) AND on the main thread (Shutdown on a
     // live provider switch, plugin unload). Only one of them may enter the vendor Destroy: a second caller while
     // the first is inside it returns at once (double ffxDestroyContext = access violation, 2026-09-03).

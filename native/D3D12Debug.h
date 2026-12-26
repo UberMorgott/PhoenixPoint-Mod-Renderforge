@@ -22,6 +22,7 @@ namespace RfDbg
     // with DXGI_ERROR_DEVICE_REMOVED 0x887a0005) and only -force-d3d12-debug can provide it.
     void EarlyEnable(ID3D12Device* existing);
     void Attach(ID3D12Device* dev);                       // QI InfoQueue / DRED once
+    void Detach();                                        // unregister callback + release InfoQueue
     void Drain();                                         // info-queue messages -> log
     void Removed(ID3D12Device* dev, const char* where);   // GetDeviceRemovedReason + DRED dump
     void Resource(const char* tag, ID3D12Resource* r);

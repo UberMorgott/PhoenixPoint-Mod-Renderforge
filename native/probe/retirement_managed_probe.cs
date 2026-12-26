@@ -33,7 +33,7 @@ namespace Renderforge {
  class RenderforgeMod { public static RenderforgeMod Instance=new RenderforgeMod(); public Log Logger=new Log(); public DlssConfig Cfg=new DlssConfig(); public static string ModDir=""; public static void ApplyFrameRate(){} public static void Toggle(){} public static void ToggleOverlay(){} }
  static class MipBias { public static void Reset(){} public static void Reapply(){} }
  static class Native {
- public const int FG_PROVIDER_NONE=0,FG_PROVIDER_DLSS=1,FG_PROVIDER_FSR=2,FG_PROVIDER_XESS=3,FG_ERR_NO_PROVIDER=-1,FG_ERR_PROVIDER_FAILED=-2,FG_OK=0,DLSS_EV_RELEASE=3;
+ public const int FG_PROVIDER_NONE=0,FG_PROVIDER_DLSS=1,FG_PROVIDER_FSR=2,FG_PROVIDER_XESS=3,FG_ERR_NO_PROVIDER=4,FG_ERR_PROVIDER_FAILED=5,FG_ERR_UNSUPPORTED_MULTIPLIER=6,FG_OK=0,DLSS_EV_RELEASE=3;
  public static IntPtr Handle=(IntPtr)1; public static int ShutdownReady=1,Alive=0,InitCalls,Result=1;
  public static int Fg_Pump()=>ShutdownReady; public static int Fg_Shutdown(){if(ShutdownReady==1)Alive=0; return ShutdownReady;}
  public static int Fg_Alive()=>Alive; public static int Fg_Provider()=>FG_PROVIDER_DLSS; public static uint Fg_Caps()=>1;
@@ -45,7 +45,7 @@ namespace Renderforge {
  public static DlssDriver Instance {get;private set;}
  private enum Gen { Idle,Creating,Live,Releasing }
  internal bool Retiring => gen == Gen.Releasing;
- private Gen gen; private bool shutdownRequested,releaseQueued,broken; private static bool quitting; private static DlssDriver orphan;
+ private Gen gen; private bool shutdownRequested,releaseQueued,broken,destroyed,switchPending; private static bool quitting; private static DlssDriver orphan;
  private RenderforgeMode wantMode; private UpscalerKind switchTo; private int genFrames;
  private RenderTexture colorRT,depthRT,mvRT,outRT; private CommandBuffer cbCopy,cbEval,cbPresent; private Camera present;
  private IntPtr colorPtr,depthPtr,mvPtr,outPtr,evFn; private int lastScreenW,lastScreenH; private float mipReapplyAt;

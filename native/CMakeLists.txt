@@ -12,7 +12,7 @@ if(NOT EXISTS "${NGX_LIB}")
     message(FATAL_ERROR "nvsdk_ngx_d.lib not found at ${NGX_LIB} (DLSS_SDK=${DLSS_SDK})")
 endif()
 
-# AMD FidelityFX SDK 2.3: HEADERS ONLY. The ffx-api is loaded at runtime with LoadLibrary/GetProcAddress
+# AMD FidelityFX SDK 2.4: HEADERS ONLY. The ffx-api is loaded at runtime with LoadLibrary/GetProcAddress
 # (FfxLoader.cpp), so no AMD .lib is linked and the shim loads fine without the AMD DLLs present.
 set(FFX_SDK "${CMAKE_SOURCE_DIR}/../../refs/FidelityFX-SDK" CACHE PATH "AMD FidelityFX SDK root")
 get_filename_component(FFX_SDK "${FFX_SDK}" ABSOLUTE)
@@ -39,7 +39,7 @@ if(NOT EXISTS "${XESS_FG_LIB}" OR NOT EXISTS "${XELL_LIB}")
     message(FATAL_ERROR "libxess_fg.lib / libxell.lib not found under ${XESS_SDK}/lib")
 endif()
 
-# NVIDIA Streamline 2.14.1 (FgStreamline.cpp, DLSS-G / MFG): HEADERS ONLY. sl.interposer.dll is LoadLibraryW'd from the
+# NVIDIA Streamline 2.14.16 (FgStreamline.cpp, DLSS-G / MFG): HEADERS ONLY. sl.interposer.dll is LoadLibraryW'd from the
 # mod folder and every entry point GetProcAddress'd, so nothing is linked and the shim loads without the NVIDIA FG DLLs.
 set(SL_SDK "${CMAKE_SOURCE_DIR}/../../refs/Streamline" CACHE PATH "NVIDIA Streamline SDK root")
 get_filename_component(SL_SDK "${SL_SDK}" ABSOLUTE)

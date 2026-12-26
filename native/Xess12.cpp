@@ -101,15 +101,27 @@ HMODULE LoadFrom(const wchar_t* dir, const wchar_t* name)
     return LoadLibraryW(path);
 }
 
+// libxess.dll stays resident for the process lifetime because the /DELAYLOAD thunks stay bound to it.
+// Caching the HMODULE at file scope avoids incrementing the module refcount on every Shutdown/Init cycle.
+HMODULE g_xessLib = NULL;
+
+HMODULE LoadXessLib(const wchar_t* dir)
+{
+    if (g_xessLib) return g_xessLib;
+    g_xessLib = LoadFrom(dir, L"libxess.dll");
+    return g_xessLib;
+}
+
 struct Xess12 : IDevice
 {
     ID3D12Device* device;
     D3D12Ring ring;
     OwnedSet12 owned;               // the resources XeSS touches; Unity's RTs are only copied (D3D12Owned.h)
     SharpenPass12 sharpen;
-    HMODULE lib;                    // libxess.dll pinned from the mod folder; stays resident (delay-load bound to it)
+    HMODULE lib;                    // non-NULL once Init bound to g_xessLib
+    SRWLOCK ctxLock;                // guards uninitialised `ctx` between main-thread GetOptimal and render-thread Create/Destroy
     xess_context_handle_t ctx;      // NULL until needed; destroyed by ReleaseFeature/Shutdown
-    int initialised;                // xessD3D12Init succeeded on `ctx` for the current CreateParams
+    RfAtomic<int> initialised;      // xessD3D12Init succeeded on `ctx` for the current CreateParams
     unsigned outW, outH;
     bool srgbViews;                 // DLSS_F_SRGB_VIEWS of the live init -> owned.Ensure (D3D12Owned.h Typed)
     float velScaleX, velScaleY;     // last values pushed with xessSetVelocityScale
@@ -117,14 +129,19 @@ struct Xess12 : IDevice
     char version[64];              // "2.0.2 DP4a" / "2.0.2 XMX"
     wchar_t dllDir[MAX_PATH];
     ID3D12Resource* logged;
+    // Main-thread GetOptimal cache for the current output size (avoids repeat queries and throwaway contexts).
+    struct OptEntry { bool valid; unsigned rw, rh, mnw, mnh, mxw, mxh; };
+    unsigned optOutW, optOutH;
+    OptEntry optCache[7];
 
-    Xess12() { Zero(); }
+    Xess12() { InitializeSRWLock(&ctxLock); Zero(); }
 
     void Zero()
     {
         device = NULL; lib = NULL; ctx = NULL; initialised = 0;
         outW = outH = 0; srgbViews = false; velScaleX = velScaleY = 0.0f; version[0] = 0; dllDir[0] = 0; logged = NULL;
         jitterSignX = kJitterSignX; jitterSignY = kJitterSignY;
+        optOutW = optOutH = 0; memset(optCache, 0, sizeof(optCache));
         ring.Zero();
         owned.Zero();
         sharpen.Zero();
@@ -133,7 +150,7 @@ struct Xess12 : IDevice
     }
 
     int Api() const override { return 12; }
-    bool FeatureAlive() const override { return initialised != 0; }
+    bool FeatureAlive() const override { return initialised.load() != 0; }
     const OwnedSet12* Owned12() const override { return &owned; }
     const D3D12Ring* Ring12() const override { return &ring; }
 
@@ -181,10 +198,13 @@ struct Xess12 : IDevice
     {
         if (!BeginDestroy()) return false;
         if (!ring.WaitIdle(0) && !ring.Removed()) { EndDestroy(); return false; }
-        if (ctx && xessDestroyContext(ctx) != XESS_RESULT_SUCCESS) { EndDestroy(); return false; }
-        ctx = NULL;
+        AcquireSRWLockExclusive(&ctxLock);
         initialised = 0;
+        if (ctx && xessDestroyContext(ctx) != XESS_RESULT_SUCCESS) { ReleaseSRWLockExclusive(&ctxLock); EndDestroy(); return false; }
+        ctx = NULL;
+        ReleaseSRWLockExclusive(&ctxLock);
         owned.Release();                       // idle above; the next execute re-creates the set at its own size
+        sharpen.InvalidateDescriptors();
         EndDestroy();
         return true;
     }
@@ -203,16 +223,14 @@ struct Xess12 : IDevice
         if (FAILED(hr) || !device) return DLSS_ERR_NO_DEVICE;
 
         if (!g_unityD3D12) { device->Release(); device = NULL; return DLSS_ERR_NO_UNITY_IFACE; }
-        ring.Attach(device);
-        sharpen.Attach(device, this);
+        if (inDllDir) wcsncpy_s(dllDir, inDllDir, _TRUNCATE);
+        // Pin BEFORE attaching ring/sharpen or calling xess*: missing DLL must not leak fence/qheap or leave dangling device pointers.
+        lib = LoadXessLib(dllDir);
+        if (!lib) { device->Release(); device = NULL; return DLSS_ERR_NO_PROVIDER_DLL; }
+
         RfDbg::Attach(device);
         ReadJitterSign("RENDERFORGE_XESS_JITTER_SIGN", &jitterSignX, &jitterSignY);
         RfDbg::Log("XeSS: jitterSign=%d,%d", (int)jitterSignX, (int)jitterSignY);
-
-        if (inDllDir) wcsncpy_s(dllDir, inDllDir, _TRUNCATE);
-        // Pin BEFORE the first xess* call: that is what the delay-load helper binds to.
-        lib = LoadFrom(dllDir, L"libxess.dll");
-        if (!lib) { device->Release(); device = NULL; ring.Zero(); return DLSS_ERR_NO_PROVIDER_DLL; }
 
         // xess.h:377 - CreateContext itself reports a GPU without SM 6.4 + DP4a or a driver that cannot run XeSS.
         xess_result_t r = EnsureContext();
@@ -222,6 +240,8 @@ struct Xess12 : IDevice
             if (r == XESS_RESULT_ERROR_UNSUPPORTED_DRIVER) return initCode = DLSS_ERR_NEEDS_DRIVER;
             return initCode = DLSS_ERR_INIT_FAILED;
         }
+        ring.Attach(device);
+        sharpen.Attach(device, this);
 
         // Execution path. xess.h:216-218: xessGetIntelXeFXVersion returns the loaded Intel XeFX library version on
         // Intel platforms and 0.0.0 everywhere else - that zero IS the cross-vendor DP4a path, and it is the only
@@ -242,17 +262,38 @@ struct Xess12 : IDevice
                                 unsigned* maxW, unsigned* maxH) override
     {
         if (!lib || !device) return NVSDK_NGX_Result_FAIL_NotInitialized;
-        // Main thread, while `ctx` may be mid-Create/Execute on the render thread (see EnsureContext): query a
-        // throwaway context. The guide's own order is CreateContext -> xessGetOptimalInputResolution -> xess*Init
-        // ("Fixed Input Resolution" sample), so a never-initialised context answers this; the probe relies on it too.
-        xess_context_handle_t tmp = NULL;
-        xess_result_t r = xessD3D12CreateContext(device, &tmp);
-        if (r != XESS_RESULT_SUCCESS) { lastError = DLSS_ERR_XESS; RfDbg::Log("XeSS: CreateContext failed %d", (int)r); return Map(r); }
-        // xessGetInputResolution is deprecated since XeSS 1.2; this one also yields the dynamic range.
+        if (optOutW != oW || optOutH != oH) { optOutW = oW; optOutH = oH; memset(optCache, 0, sizeof(optCache)); }
+        const bool cacheable = quality >= 0 && quality < 7;
+        if (cacheable && optCache[quality].valid) {
+            const OptEntry& e = optCache[quality];
+            if (renderW) *renderW = e.rw;  if (renderH) *renderH = e.rh;
+            if (minW) *minW = e.mnw;       if (minH) *minH = e.mnh;
+            if (maxW) *maxW = e.mxw;       if (maxH) *maxH = e.mxh;
+            return NVSDK_NGX_Result_Success;
+        }
+        // Reuse the Init-created `ctx` while it is still uninitialised (startup path, avoids a throwaway
+        // xessD3D12CreateContext). Once `ctx` is live on the render thread, fall back to a throwaway context.
         xess_2d_t out = { oW, oH }, opt = {}, mn = {}, mx = {};
-        r = xessGetOptimalInputResolution(tmp, &out, ToXessQuality(quality), &opt, &mn, &mx);
-        xessDestroyContext(tmp);
+        xess_result_t r = XESS_RESULT_ERROR_UNKNOWN;
+        bool queried = false;
+        AcquireSRWLockExclusive(&ctxLock);
+        if (ctx && !initialised.load()) {
+            r = xessGetOptimalInputResolution(ctx, &out, ToXessQuality(quality), &opt, &mn, &mx);
+            queried = true;
+        }
+        ReleaseSRWLockExclusive(&ctxLock);
+        if (!queried) {
+            xess_context_handle_t tmp = NULL;
+            r = xessD3D12CreateContext(device, &tmp);
+            if (r != XESS_RESULT_SUCCESS) { lastError = DLSS_ERR_XESS; RfDbg::Log("XeSS: CreateContext failed %d", (int)r); return Map(r); }
+            r = xessGetOptimalInputResolution(tmp, &out, ToXessQuality(quality), &opt, &mn, &mx);
+            xessDestroyContext(tmp);
+        }
         if (r != XESS_RESULT_SUCCESS || !opt.x || !opt.y) { lastError = DLSS_ERR_XESS; return Map(r); }
+        if (cacheable) {
+            OptEntry& e = optCache[quality];
+            e.valid = true; e.rw = opt.x; e.rh = opt.y; e.mnw = mn.x; e.mnh = mn.y; e.mxw = mx.x; e.mxh = mx.y;
+        }
         if (renderW) *renderW = opt.x; if (renderH) *renderH = opt.y;
         if (minW) *minW = mn.x;        if (minH) *minH = mn.y;
         if (maxW) *maxW = mx.x;        if (maxH) *maxH = mx.y;
@@ -264,9 +305,10 @@ struct Xess12 : IDevice
         if (!lib || !device || !g_unityD3D12) { lastCreate = NVSDK_NGX_Result_FAIL_NotInitialized; return; }
         if (!cp.w || !cp.outW) { lastCreate = NVSDK_NGX_Result_FAIL_InvalidParameter; return; }
         // Re-init on a live context is allowed once no command list is pending (xess_d3d12.h:149-150).
-        if (initialised && !ring.WaitIdle(0)) { lastCreate = NVSDK_NGX_Result_FAIL_PlatformError; return; }
+        if (initialised.load() && !ring.WaitIdle(0)) { lastCreate = NVSDK_NGX_Result_FAIL_PlatformError; return; }
+        AcquireSRWLockExclusive(&ctxLock);
         xess_result_t r = EnsureContext();
-        if (r != XESS_RESULT_SUCCESS) { lastCreate = Map(r); lastError = DLSS_ERR_XESS; return; }
+        if (r != XESS_RESULT_SUCCESS) { ReleaseSRWLockExclusive(&ctxLock); lastCreate = Map(r); lastError = DLSS_ERR_XESS; return; }
 
         // xess_d3d12_init_params_t (xess_d3d12.h:84-112): outputResolution is an xess_2d_t; the heaps and the
         // pipeline library stay NULL (internal allocation, no pre-built pipelines - xessD3D12BuildPipelines only
@@ -282,8 +324,14 @@ struct Xess12 : IDevice
         RfDbg::Log("XeSS Create: %ux%u -> %ux%u q=%d flags=0x%X", cp.w, cp.h, cp.outW, cp.outH, cp.quality, ip.initFlags);
         r = xessD3D12Init(ctx, &ip);
         lastCreate = Map(r);
-        if (r != XESS_RESULT_SUCCESS) { initialised = 0; lastError = DLSS_ERR_XESS; RfDbg::Log("XeSS Create: init failed %d", (int)r); return; }
+        if (r != XESS_RESULT_SUCCESS) {
+            initialised = 0;
+            ReleaseSRWLockExclusive(&ctxLock);
+            lastError = DLSS_ERR_XESS; RfDbg::Log("XeSS Create: init failed %d", (int)r);
+            return;
+        }
         initialised = 1;
+        ReleaseSRWLockExclusive(&ctxLock);
         outW = cp.outW; outH = cp.outH;
         srgbViews = cp.SrgbViews();
         // Jitter arrives in render-resolution pixels in [-0.5, 0.5] already (only the axis signs are applied, per
@@ -333,7 +381,7 @@ struct Xess12 : IDevice
             lastEval = NVSDK_NGX_Result_FAIL_OutOfGPUMemory; lastError = (int)lastEval;
         } else {
             bool grade = PostShaderEnabled(fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade);
-            bool doPost = (fp.sharpness > 0.0f || grade) && sharpen.TargetEnsure(owned.out, ring, grade);
+            bool doPost = (fp.sharpness > 0.0f || grade) && sharpen.TargetEnsure(owned.out, ring, grade, owned.serial);
 
             // Motion vectors: Unity's texture is (current - previous) in UV space; the driver's negative scale
             // turns it into "current -> previous in pixels", which is exactly XeSS's convention (guide "Motion
@@ -364,7 +412,7 @@ struct Xess12 : IDevice
             lastEval = Map(r);
             if (r != XESS_RESULT_SUCCESS) { lastError = DLSS_ERR_XESS; RfDbg::Log("XeSS Execute: failed %d", (int)r); }
             // XeSS binds its own heap/root signature/PSO on this list; the sharpen pass re-binds all three.
-            else if (doPost) sharpen.Run(cl, owned.out, fp.sharpness, fp.lutPreset, fp.lutStrength, ring.ringIdx, fp.style, fp.colorVision, fp.grade);
+            else if (doPost) sharpen.Run(cl, owned.out, fp.sharpness, fp.lutPreset, fp.lutStrength, ring.ringIdx, fp.style, fp.colorVision, fp.grade, owned.serial);
             ring.Stamp(2);
             owned.Leave(cl, output);
         }
@@ -392,6 +440,7 @@ struct Xess12 : IDevice
         if (!DestroyContext() || !ring.Release()) return false;
         owned.Release();
         sharpen.Release();
+        RfDbg::Detach();
         if (device) { device->Release(); device = NULL; }
         Zero();                 // libxess.dll stays resident: the delay-load thunks are bound to it
         return true;

@@ -92,6 +92,7 @@ void EarlyEnable(ID3D12Device* existing)
 }
 
 static int g_callback = 0;   // ID3D12InfoQueue1 message callback registered: Drain() no longer logs (it would duplicate)
+static DWORD g_cookie = 0;
 
 #ifdef __ID3D12InfoQueue1_INTERFACE_DEFINED__
 // Logged on the thread that raised the message, so the thread id tells whose call it was (our Evaluate logs its
@@ -116,12 +117,31 @@ void Attach(ID3D12Device* dev)
 #ifdef __ID3D12InfoQueue1_INTERFACE_DEFINED__
     ID3D12InfoQueue1* iq1 = NULL;
     if (g_iq && SUCCEEDED(g_iq->QueryInterface(__uuidof(ID3D12InfoQueue1), (void**)&iq1)) && iq1) {
-        DWORD cookie = 0;
-        g_callback = SUCCEEDED(iq1->RegisterMessageCallback(&OnMessage, D3D12_MESSAGE_CALLBACK_FLAG_NONE, NULL, &cookie)) ? 1 : 0;
+        g_cookie = 0;
+        g_callback = SUCCEEDED(iq1->RegisterMessageCallback(&OnMessage, D3D12_MESSAGE_CALLBACK_FLAG_NONE, NULL, &g_cookie)) ? 1 : 0;
         iq1->Release();
     }
     Log("Attach: InfoQueue1 message callback %s", g_callback ? "registered (messages carry tid=)" : "unavailable");
 #endif
+}
+
+void Detach()
+{
+    if (!g_attached) return;
+#ifdef __ID3D12InfoQueue1_INTERFACE_DEFINED__
+    if (g_callback && g_iq) {
+        ID3D12InfoQueue1* iq1 = NULL;
+        if (SUCCEEDED(g_iq->QueryInterface(__uuidof(ID3D12InfoQueue1), (void**)&iq1)) && iq1) {
+            iq1->UnregisterMessageCallback(g_cookie);
+            iq1->Release();
+        }
+        g_callback = 0;
+        g_cookie = 0;
+    }
+#endif
+    if (g_iq) { g_iq->Release(); g_iq = NULL; }
+    g_attached = 0;
+    g_lastRemoved = S_OK;
 }
 
 void Drain()

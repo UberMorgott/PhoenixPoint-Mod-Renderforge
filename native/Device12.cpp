@@ -29,6 +29,7 @@ struct Device12 : IDevice
     ID3D12Device* device;
     NVSDK_NGX_Parameter* params;
     NVSDK_NGX_Handle* feature;
+    RfAtomic<int> featureReady;   // 1 only when Create AND End(0) succeeded; `feature` may still be non-NULL to release
     int ngxInitialized;
     int needsDriver;
     unsigned minDriverMajor, minDriverMinor;
@@ -45,7 +46,7 @@ struct Device12 : IDevice
 
     void Zero()
     {
-        device = NULL; params = NULL; feature = NULL; srgbViews = false;
+        device = NULL; params = NULL; feature = NULL; featureReady = 0; srgbViews = false;
         ngxInitialized = 0; initCode = 0; needsDriver = 0; minDriverMajor = minDriverMinor = 0; dllDir[0] = 0;
         ring.Zero();
         owned.Zero();
@@ -55,7 +56,7 @@ struct Device12 : IDevice
     }
 
     int Api() const override { return 12; }
-    bool FeatureAlive() const override { return feature != NULL; }
+    bool FeatureAlive() const override { return featureReady.load() != 0; }
     bool PostAlive() const override { return device != NULL && g_unityD3D12 != NULL; }
     const OwnedSet12* Owned12() const override { return &owned; }
     const D3D12Ring* Ring12() const override { return &ring; }
@@ -91,7 +92,7 @@ struct Device12 : IDevice
         NVSDK_NGX_FeatureCommonInfo common = {};
         common.PathListInfo.Path = paths;
         common.PathListInfo.Length = inDllDir ? 1 : 0;
-        common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+        common.LoggingInfo.MinimumLoggingLevel = RfNgxLogLevel();
 
         // DEV ONLY (RfFakeInitCode, Device.h): =2 does not CALL NVSDK_NGX_D3D12_Init_with_ProjectID at all, it
         // supplies the failing result in its place, so the REAL branch below runs (device retention included) and
@@ -160,10 +161,23 @@ struct Device12 : IDevice
         if (!cl) { lastCreate = NVSDK_NGX_Result_FAIL_PlatformError; return; }   // Begin() set lastError
         // Node masks are "Multi GPU only (default 1)" (DLSS guide p.56 7.1).
         RfDbg::Log("Create: %ux%u -> %ux%u q=%d flags=0x%X", cp.w, cp.h, cp.outW, cp.outH, cp.quality, cp.ngxFlags);
-        lastCreate = NGX_D3D12_CREATE_DLSS_EXT(cl, 1, 1, &feature, params, &dcp);
-        End(0);                     // the list must be closed and submitted even when NGX failed
-        if (NVSDK_NGX_FAILED(lastCreate)) { feature = NULL; lastError = (int)lastCreate; }
-        RfDbg::Log("Create: result=0x%X feature=%p", (unsigned)lastCreate, (void*)feature);
+        featureReady = 0;
+        NVSDK_NGX_Result cr = NGX_D3D12_CREATE_DLSS_EXT(cl, 1, 1, &feature, params, &dcp);
+        bool ended = End(0);        // the list must be closed and submitted even when NGX failed
+        if (NVSDK_NGX_FAILED(cr)) {
+            feature = NULL;
+            lastCreate = cr;
+            lastError = (int)cr;
+        } else if (!ended) {
+            // Keep `feature` non-NULL so ReleaseFeature/Shutdown frees the allocated NGX handle, while
+            // `featureReady` stays 0 so FeatureAlive() is false and Evaluate refuses to run on it.
+            lastCreate = NVSDK_NGX_Result_FAIL_PlatformError;
+            lastError = DLSS_ERR_NO_CONTEXT;
+        } else {
+            lastCreate = cr;
+            featureReady = 1;
+        }
+        RfDbg::Log("Create: result=0x%X feature=%p ready=%d", (unsigned)lastCreate.load(), (void*)feature, featureReady.load());
         RfDbg::Drain();
         RfDbg::Removed(device, "Create");
         logged = NULL;                    // re-log the resource descs for the new generation
@@ -183,8 +197,8 @@ struct Device12 : IDevice
         if (!color || !output || (!passthrough && (!fp.depth || !fp.mv))) {
             lastEval = NVSDK_NGX_Result_FAIL_MissingInput; lastError = (int)lastEval; return;
         }
-        if (!passthrough && (!feature || !params)) {
-            lastEval = NVSDK_NGX_Result_FAIL_FeatureNotFound; lastError = (int)lastEval; return;
+        if (!passthrough && (!FeatureAlive() || !feature || !params)) {
+            lastEval = NVSDK_NGX_Result_FAIL_FeatureNotFound; lastError = (int)NVSDK_NGX_Result_FAIL_FeatureNotFound; return;
         }
         if (passthrough && !SameSize(color, output)) {
             lastEval = NVSDK_NGX_Result_FAIL_InvalidParameter; lastError = DLSS_ERR_PASSTHROUGH_SIZE; return;
@@ -209,7 +223,7 @@ struct Device12 : IDevice
         } else {
             bool grade = PostShaderEnabled(fp.lutPreset, fp.lutStrength, fp.style, fp.colorVision, fp.grade);
             // With a post effect on, NGX writes sharpen.target and the shared pass produces owned.out.
-            bool doPost = (fp.sharpness > 0.0f || grade) && sharpen.TargetEnsure(owned.out, ring, grade);
+            bool doPost = (fp.sharpness > 0.0f || grade) && sharpen.TargetEnsure(owned.out, ring, grade, owned.serial);
 
             NVSDK_NGX_D3D12_DLSS_Eval_Params ep = {};
             ep.Feature.pInColor = owned.color;
@@ -229,9 +243,10 @@ struct Device12 : IDevice
             owned.Enter(cl, color, depth, mv);
             ring.Stamp(1);
             // NGX "always transitions buffers back to these known states" (guide p.14 3.4), so Leave starts from them.
-            lastEval = NGX_D3D12_EVALUATE_DLSS_EXT(cl, feature, params, &ep);
-            if (NVSDK_NGX_FAILED(lastEval)) lastError = (int)lastEval;
-            else if (doPost) sharpen.Run(cl, owned.out, fp.sharpness, fp.lutPreset, fp.lutStrength, ring.ringIdx, fp.style, fp.colorVision, fp.grade);
+            NVSDK_NGX_Result er = NGX_D3D12_EVALUATE_DLSS_EXT(cl, feature, params, &ep);
+            lastEval = er;
+            if (NVSDK_NGX_FAILED(er)) lastError = (int)er;
+            else if (doPost) sharpen.Run(cl, owned.out, fp.sharpness, fp.lutPreset, fp.lutStrength, ring.ringIdx, fp.style, fp.colorVision, fp.grade, owned.serial);
             ring.Stamp(2);
             owned.Leave(cl, output);
         }
@@ -254,9 +269,11 @@ struct Device12 : IDevice
     {
         if (!BeginDestroy()) return false;
         if (!ring.WaitIdle(0) && !ring.Removed()) { EndDestroy(); return false; }
+        featureReady = 0;
         if (feature && NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_ReleaseFeature(feature))) { EndDestroy(); return false; }
         feature = NULL;
         owned.Release();                  // idle above; a new generation re-creates the set at its own size
+        sharpen.InvalidateDescriptors();
         EndDestroy();
         return true;
     }
@@ -268,6 +285,7 @@ struct Device12 : IDevice
         sharpen.Release();
         if (params) { NVSDK_NGX_D3D12_DestroyParameters(params); params = NULL; }
         if (ngxInitialized) { NVSDK_NGX_D3D12_Shutdown1(device); ngxInitialized = 0; }
+        RfDbg::Detach();
         if (device) { device->Release(); device = NULL; }
         Zero();
         return true;

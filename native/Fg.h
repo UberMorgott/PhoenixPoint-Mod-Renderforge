@@ -22,6 +22,8 @@ bool FgHookInstall(ID3D12CommandQueue* queue);
 // Restores every slot that still holds our function (compare-exchange, a later hook on top of ours is left
 // alone), then waits (bounded) for the hooks in flight to leave. Plugin unload only.
 void FgHookRemove(void);
+// Device shutdown: forgets the app swapchain and clears device-bound hook state so FG recovers on device recreation.
+void FgHookResetDevice(void);
 // Bracket OUR OWN swapchain creations (the child / vendor proxy chains in FgHostInit): the slots hold dxgi's
 // originals while a factory call runs, so a third party that hooks "whatever the new chain's vtable points at"
 // (the Steam overlay re-hooks on every CreateSwapChain*) finds dxgi, never our function - a detour on our hook
@@ -219,7 +221,7 @@ int  FgHostCaptureStatus(void);                           // 0 idle, 1 armed, 2 
 IFgProvider* MakeFgProviderNone(void);
 IFgProvider* MakeFgProviderFsr(void);
 IFgProvider* MakeFgProviderXess(void);      // XeSS-FG + XeLL on the child HWND (FgXess.cpp)
-IFgProvider* MakeFgProviderStreamline(void); // DLSS-G / MFG via Streamline 2.12 manual hooking on the child HWND (FgStreamline.cpp)
+IFgProvider* MakeFgProviderStreamline(void); // DLSS-G / MFG via Streamline 2.14.16 manual hooking on the child HWND (FgStreamline.cpp)
 
 // ---------------------------------------------------------------- our own HWND (FgWnd.cpp)
 
@@ -256,9 +258,10 @@ void FgHostPrepare(const FgFrame* ev);       // render thread, DLSS_EV_FG_PREPAR
 // Main thread, every frame (Fg_Pump): destroys a chain that was detached by the render/UI thread. Returns 1 when
 // no chain is alive or detached afterwards.
 int  FgHostPump(void);
-// Main thread. Detaches AND destroys the chain before returning; 1 = destroyed (or none), 0 = the render thread
-// or GPU/provider retirement is still pending. Ownership is retained; the next pump retries.
+// Main thread. Non-blocking teardown (0 ms wait): 1 = destroyed (or none), 0 = still pinned or retiring (pump retries).
 int  FgHostShutdown(void);
+// Device shutdown / plugin unload: bounded synchronous teardown (waits up to `waitMs` for unpin and GPU idle).
+int  FgHostShutdownSync(DWORD waitMs);
 void FgHostTearDown(const char* why);        // any thread: DETACH only (Fg_Alive -> 0, the driver's pump destroys, then rebuilds)
 int  FgHostRetired(void);                    // 1 only after detached teardown completed
 int  FgHostAlive(void);                      // 1 while a live chain exists

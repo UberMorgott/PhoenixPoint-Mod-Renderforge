@@ -22,15 +22,15 @@ $cmake = 'C:\Program Files\CMake\bin\cmake.exe'
 
 if (-not (Test-Path $cmake)) { throw "cmake not found at $cmake" }
 # Shipped DLSS runtime = the SDK's rel nvngx_dlss.dll slot, overwritten with the newest NVIDIA-signed build
-# (currently the SDK's own 310.9.1 build, DLSS SDK v310.9.1, 2026-09-28). Signature is verified so a tampered/packed DLL never ships.
+# (currently the SDK's own 310.9.16 build, DLSS SDK v310.9.16, 2026-10-16). Signature is verified so a tampered/packed DLL never ships.
 $ngxDll = Join-Path $sdk 'lib\Windows_x86_64\rel\nvngx_dlss.dll'
 if (-not (Test-Path $ngxDll)) { throw "nvngx_dlss.dll not found at $ngxDll" }
 $sig = Get-AuthenticodeSignature $ngxDll
 if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA Corporation') { throw "nvngx_dlss.dll signature invalid: $ngxDll" }
 Write-Host "nvngx_dlss.dll $((Get-Item $ngxDll).VersionInfo.FileVersion) from $ngxDll"
 
-# AMD FidelityFX SDK 2.3 signed binaries: the small loader, the upscaler DLL (FSR 4.1.1 ML + 3.1.5 fallback
-# in one file) and the frame-generation DLL (FG 4.0.1 ML + 3.1.x analytical). All Authenticode-signed by AMD;
+# AMD FidelityFX SDK 2.4 signed binaries: the small loader, the upscaler DLL (FSR 4.1.2 ML + 3.1.6 fallback
+# in one file) and the frame-generation DLL (FG 4.0.2 ML + 3.1.x analytical). All Authenticode-signed by AMD;
 # a tampered or repacked DLL must never ship.
 $ffxSdk = Join-Path $root '..\refs\FidelityFX-SDK'
 $amdBin = Join-Path $ffxSdk 'Kits\FidelityFX\signedbin'
@@ -60,8 +60,8 @@ foreach ($dll in $xessFgDll, $xellDll) {
     Write-Host ("{0} {1} from {2}" -f (Split-Path $dll -Leaf), (Get-Item $dll).VersionInfo.FileVersion, $dll)
 }
 
-# NVIDIA Streamline 2.14.1 (FgStreamline.cpp: DLSS-G / MFG, Reflex, PCL), all NVIDIA-signed, loaded at runtime only.
-# nvngx_dlssg.dll: the SDK's bin\x64 copy can lag; ship the newest NVIDIA-signed build from latest-dll\ (310.9.1 = SL 2.14.1 bin\x64 copy).
+# NVIDIA Streamline 2.14.16 (FgStreamline.cpp: DLSS-G / MFG, Reflex, PCL), all NVIDIA-signed, loaded at runtime only.
+# nvngx_dlssg.dll: the SDK's bin\x64 copy can lag; ship the newest NVIDIA-signed build from latest-dll\ (310.9.16 = SL 2.14.16 bin\x64 copy).
 $slSdk = Join-Path $root '..\refs\Streamline'
 $slDlls = @('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll') | ForEach-Object { Join-Path $slSdk "bin\x64\$_" }
 $slDlls += Join-Path $slSdk 'latest-dll\nvngx_dlssg.dll'
@@ -72,7 +72,7 @@ foreach ($dll in $slDlls) {
     Write-Host ("{0} {1} from {2}" -f (Split-Path $dll -Leaf), (Get-Item $dll).VersionInfo.FileVersion, $dll)
 }
 $dlssgVer = (Get-Item $slDlls[-1]).VersionInfo.FileVersion -replace '[ ,]+', '.'
-if ($dlssgVer -notlike '310.9.*') { Write-Warning "nvngx_dlssg.dll is $dlssgVer, expected a 310.9.* build (refs\Streamline\latest-dll, 310.9.1 verified) - shipping it anyway" }
+if ($dlssgVer -notlike '310.9.*') { Write-Warning "nvngx_dlssg.dll is $dlssgVer, expected a 310.9.* build (refs\Streamline\latest-dll, 310.9.16 verified) - shipping it anyway" }
 
 # --- Objects follow source CONTENT, not file time -------------------------------------------------------------------
 # MSBuild rebuilds an object when an input is NEWER than it. A file whose content changed while its mtime did not move

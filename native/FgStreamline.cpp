@@ -1,4 +1,4 @@
-// FgStreamline.cpp - NVIDIA DLSS Frame Generation / Multi Frame Generation through Streamline 2.12.0 (sl.dlss_g +
+// FgStreamline.cpp - NVIDIA DLSS Frame Generation / Multi Frame Generation through Streamline 2.14.16 (sl.dlss_g +
 // sl.reflex + sl.pcl) as an IFgProvider, D3D12 only, MANUAL HOOKING mode.
 //
 // Streamline normally interposes DXGI/D3D from process start. A mod loaded after Unity built its device cannot, and an
@@ -114,6 +114,7 @@ struct SlCore
     // before the chain is released) and of Idle() are such sets with no Present behind them; the eOn of the next
     // chain / of the resume then waits one prepared frame (IssueOptions kOptHold).
     volatile LONG               presents, optStamp;
+    int                         verbose;       // RENDERFORGE_SL_VERBOSE=1
     char                        version[64];
 };
 SlCore g_sl;
@@ -216,8 +217,9 @@ int SlUp(const FgSetup& s)
     sl::Feature features[3] = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL };
     sl::Preferences pref{};
     char env[8] = {};
+    g_sl.verbose = GetEnvironmentVariableA("RENDERFORGE_SL_VERBOSE", env, sizeof(env)) && env[0] == '1' ? 1 : 0;
     pref.showConsole = false;
-    pref.logLevel = GetEnvironmentVariableA("RENDERFORGE_SL_VERBOSE", env, sizeof(env)) && env[0] == '1' ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
+    pref.logLevel = g_sl.verbose ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
     pref.pathsToPlugins = paths;
     pref.numPathsToPlugins = 1;
     pref.pathToLogsAndData = s.dllDir;             // <modDir>\sl.log
@@ -276,7 +278,8 @@ struct ProviderStreamline : IFgProvider
     unsigned            outW, outH, buffers;
     unsigned            framesToGen;   // multiplier - 1
     unsigned            caps;
-    int                 wantOn, isOn;  // desired / applied DLSSGMode (render thread applies in Generate)
+    int                 wantOn;
+    volatile LONG       isOn;          // desired / applied DLSSGMode (atomic: read by main-thread PacerState)
     unsigned            sentW, sentH;  // mvecDepthWidth/Height last issued via slDLSSGSetOptions (re-issued on a quality switch)
     unsigned            failW, failH;  // last refused options (size, mode) + result: logged once, and what optSkip backs off
     int                 failRc, failOn;
@@ -284,7 +287,10 @@ struct ProviderStreamline : IFgProvider
     // tags the SDK refused, and `dead` - those reached kInputFailMax: the provider prepares nothing more.
     enum { kOptRetry = 30, kInputFailMax = 120 };
     unsigned            optSkip, inputFails;
-    int                 dead;
+    volatile LONG       dead;
+    volatile LONG       lowLatencyAvail; // slReflexGetState::lowLatencyAvailable (0 once compute->sleep() fails)
+    volatile LONG       needLlRefresh;   // render-thread reflexSleep failed -> main thread refreshes lowLatencyAvail
+    unsigned            llCheck;         // main-thread counter for periodic lowLatencyAvailable refresh
     unsigned            epoch;         // the host's chain generation this provider was created for (FgSetup::epoch)
     unsigned            frames;        // Prepare calls on this chain
     // Frame indices awaiting their proxy Present, in order: Prepare pushes one (constants + tags carry it), BeforePresent
@@ -311,19 +317,35 @@ struct ProviderStreamline : IFgProvider
     void Zero()
     {
         proxy = NULL; proxyFactory = NULL; queue = NULL; backFmt = DXGI_FORMAT_UNKNOWN; outW = outH = buffers = 0;
-        framesToGen = 1; caps = 0; wantOn = isOn = 0; sentW = sentH = failW = failH = 0; failRc = 0; failOn = 0; frames = 0; cur = 0; marked = 0; lastStatus = 0;
+        framesToGen = 1; caps = 0; wantOn = 0; isOn = 0; sentW = sentH = failW = failH = 0; failRc = 0; failOn = 0; frames = 0; cur = 0; marked = 0; lastStatus = 0;
         for (unsigned i = 0; i < kTokens; ++i) fifo[i] = 0;
         head = tail = 0; mainPacing = 1; paced = 0; lastPrepared = 0; limitFps = 0;
         generated = 0; warned = 0; havePrev = 0;
-        optSkip = 0; inputFails = 0; dead = 0; epoch = 0;
+        optSkip = 0; inputFails = 0; dead = 0; lowLatencyAvail = 1; needLlRefresh = 0; llCheck = 0; epoch = 0;
     }
 
     int Id() const { return FG_PROVIDER_DLSS; }
     unsigned Caps() const { return caps; }
     const char* Name() const { return "dlss"; }
     ID3D12CommandQueue* PresentQueue() { return queue; }
+    // DLSS-G must be eOff before the proxy swapchain is released (DLSS_G.md:745-748): keep the host's proxy ref alive
+    // until Destroy() confirms Off() succeeded so a failed Off() never leaves Destroy() calling Off() on a dead proxy.
+    bool ProxyOutlivesDestroy() { return true; }
 
-    int Fail(int rc) { unsigned c = caps; if (proxy) { proxy->Release(); proxy = NULL; } Destroy(true); caps = c; return rc; }
+    int Fail(int rc) { unsigned c = caps; IDXGISwapChain4* p = proxy; Destroy(true); if (p) p->Release(); caps = c; return rc; }
+
+    // Main thread: poll slReflexGetState::lowLatencyAvailable so PacerState() drops FG_PACER_HELD if Reflex's
+    // internal compute->sleep() failed (Streamline permanently clears lowLatencyAvailable while returning eOk).
+    void RefreshLowLatency()
+    {
+        if (!g_sl.reflexGetState) return;
+        static sl::ReflexState st;                       // ~10 KB: main thread only, not on stack
+        st = sl::ReflexState();
+        if (!SlTookEffect(g_sl.reflexGetState(st))) return;
+        const LONG avail = st.lowLatencyAvailable ? 1 : 0;
+        const LONG prev = InterlockedExchange(&lowLatencyAvail, avail);
+        if (prev && !avail) FgLog("sl: Reflex lowLatencyAvailable became 0 - releasing FG_PACER_HELD so Unity's limiter resumes");
+    }
 
     int Create(const FgSetup& s, IDXGISwapChain4** out)
     {
@@ -383,20 +405,26 @@ struct ProviderStreamline : IFgProvider
         sl::ViewportHandle vp(0u);
         r = g_sl.fgGetState(vp, st, NULL);
         // eWarnOutOfVRAM answers the query all the same (SlTookEffect). A query that failed is not a measurement: the
-        // value an earlier chain measured stands (0 = never measured: 2x only), or a 3x/4x rebuild under memory
-        // pressure would be refused as unsupported and the picker would lose 3x/4x.
+        // value an earlier chain measured stands; if never measured, caps stay 0 and 3x/4x returns
+        // FG_ERR_PROVIDER_FAILED (never FG_ERR_UNSUPPORTED_MULTIPLIER) so transient failure never poisons session caps.
         const bool measured = SlTookEffect(r) && st.numFramesToGenerateMax;
-        unsigned maxGen = measured ? st.numFramesToGenerateMax : (g_sl.maxGen ? g_sl.maxGen : 1);
-        if (measured) g_sl.maxGen = maxGen;            // a failed query is not a measurement: asked again with the next chain
-        caps = CapsFor(maxGen);
-        FgLog("sl: numFramesToGenerateMax=%u (rc %d, minWidthOrHeight %u, vsync %d) -> caps 0x%X", maxGen, (int)r, st.minWidthOrHeight, (int)st.bIsVsyncSupportAvailable, caps);
-        if (framesToGen > maxGen) { FgLog("sl: %ux asked, %ux supported", s.multiplier, maxGen + 1); return Fail(FG_ERR_UNSUPPORTED_MULTIPLIER); }
+        if (measured) g_sl.maxGen = st.numFramesToGenerateMax;
+        const unsigned knownMax = g_sl.maxGen;
+        caps = knownMax ? CapsFor(knownMax) : 0u;
+        FgLog("sl: numFramesToGenerateMax=%u (rc %d, minWidthOrHeight %u, vsync %d) -> caps 0x%X", knownMax, (int)r, st.minWidthOrHeight, (int)st.bIsVsyncSupportAvailable, caps);
+        if (!knownMax) {
+            if (framesToGen > 1) { FgLog("sl: %ux asked without measured caps (rc %d)", s.multiplier, (int)r); return Fail(FG_ERR_PROVIDER_FAILED); }
+        } else if (framesToGen > knownMax) {
+            FgLog("sl: %ux asked, %ux supported", s.multiplier, knownMax + 1);
+            return Fail(FG_ERR_UNSUPPORTED_MULTIPLIER);
+        }
 
         // Main-thread pacing: Reflex stays eOff until the first paced FrameBegin (frames flow); this also is the "at
         // least once" slReflexSetOptions of Reflex.md:177. Render-thread pacing (diagnostic) sleeps in Prepare: on now.
         g_sl.reflex.NewChain();                         // a refusal / back-off of the previous chain does not gate this one
         if (mainPacing) ReflexApply(sl::ReflexMode::eOff, 0);
         else ReflexApply(sl::ReflexMode::eLowLatency, LimitUs());
+        RefreshLowLatency();
         *out = proxy;
         void* nat = NULL;
         g_sl.native(proxy, &nat);
@@ -455,7 +483,8 @@ struct ProviderStreamline : IFgProvider
     enum { kOptRefused = 0, kOptReady = 1, kOptHold = 2 };
     int IssueOptions(unsigned w, unsigned h)
     {
-        if (wantOn == isOn && (!wantOn || (w == sentW && h == sentH))) return kOptReady;
+        const LONG curOn = InterlockedCompareExchange(&isOn, 0, 0);
+        if (wantOn == curOn && (!wantOn || (w == sentW && h == sentH))) return kOptReady;
         if (SlOptionsIssuedThisFrame()) return kOptHold;
         // The back-off belongs to the REQUEST that was refused: another one (the size switched back, or on again
         // after Idle) is issued at once instead of waiting out a refusal that is not about it.
@@ -464,9 +493,10 @@ struct ProviderStreamline : IFgProvider
         Options(op, wantOn ? (unsigned)sl::DLSSGMode::eOn : (unsigned)sl::DLSSGMode::eOff);
         sl::ViewportHandle vp(0u);
         sl::Result r = sl::Result::eErrorInvalidParameter;
-        if (!FgTestSdkFail("sl_options")) { r = g_sl.fgSetOptions(vp, op); SlOptionsIssued(); }
+        if (!FgTestSdkFail("sl_options")) r = g_sl.fgSetOptions(vp, op);
         if (SlTookEffect(r)) {
-            isOn = wantOn; sentW = w; sentH = h; failRc = 0; optSkip = 0;
+            SlOptionsIssued();   // only stamp when options actually took effect; failed calls must not arm kOptHold
+            InterlockedExchange(&isOn, wantOn); sentW = w; sentH = h; failRc = 0; optSkip = 0;
             FgLog("sl: DLSS-G mode %s, numFramesToGenerate=%u, options %ux%u -> %ux%u fmt %u%s", wantOn ? "eOn" : "eOff", framesToGen, w, h, outW, outH, (unsigned)backFmt,
                   r == sl::Result::eWarnOutOfVRAM ? " (eWarnOutOfVRAM: DXGI budget exhausted)" : "");
             return kOptReady;
@@ -476,7 +506,7 @@ struct ProviderStreamline : IFgProvider
         failRc = (int)r; failW = w; failH = h; failOn = wantOn;
         if (news) {
             FgLog("sl: slDLSSGSetOptions(%d) REFUSED %d for %ux%u - DLSS-G stays %s (%ux%u), frames are not prepared, retry every %d prepares", wantOn, (int)r, w, h,
-                  isOn ? "eOn" : "eOff", sentW, sentH, (int)kOptRetry);
+                  curOn ? "eOn" : "eOff", sentW, sentH, (int)kOptRetry);
         }
         return kOptRefused;
     }
@@ -495,20 +525,25 @@ struct ProviderStreamline : IFgProvider
     {
         limitFps = presentedFps;
         if (proxy && (paced || !mainPacing)) ReflexApply(sl::ReflexMode::eLowLatency, LimitUs());
-        return !g_sl.reflex.bad;
+        return !InterlockedCompareExchange(&g_sl.reflex.bad, 0, 0);
     }
 
     // Main thread (Fg.h). HELD: the Reflex options the SDK last ACCEPTED are low latency with exactly the cap wanted,
-    // and the sleep that enforces them runs (a paced frame). On a fresh chain the first paced FrameBegin has not asked
-    // yet, a refused or backed-off request leaves the previous options in effect: neither is held, the caller's
-    // limiter stays on. GENERATING: slDLSSGSetOptions(eOn) was accepted and Prepare feeds DLSS-G (not `dead`, Reflex
-    // not refused - Prepare's own gate).
+    // lowLatencyAvailable is still true, and the sleep that enforces them runs (a paced frame). On a fresh chain the
+    // first paced FrameBegin has not asked yet, a refused or backed-off request leaves the previous options in effect:
+    // neither is held, the caller's limiter stays on. GENERATING: slDLSSGSetOptions(eOn) was accepted and Prepare
+    // feeds DLSS-G (not `dead`, Reflex not refused - Prepare's own gate).
     int PacerState()
     {
         if (!proxy) return 0;
-        const FgReflexLatch& l = g_sl.reflex;
-        const bool held = limitFps && (paced || !mainPacing) && !l.bad && l.mode == (int)sl::ReflexMode::eLowLatency && l.us == LimitUs();
-        return (held ? FG_PACER_HELD : 0) | (isOn && !dead && !l.bad ? FG_PACER_GENERATING : 0);
+        if (InterlockedExchange(&needLlRefresh, 0)) RefreshLowLatency();
+        FgReflexLatch& l = g_sl.reflex;
+        const bool bad = InterlockedCompareExchange(&l.bad, 0, 0) != 0;
+        const bool llAvail = InterlockedCompareExchange(&lowLatencyAvail, 0, 0) != 0;
+        const bool on = InterlockedCompareExchange(&isOn, 0, 0) != 0;
+        const bool isDead = InterlockedCompareExchange(&dead, 0, 0) != 0;
+        const bool held = llAvail && limitFps && (paced || !mainPacing) && !bad && l.mode == (int)sl::ReflexMode::eLowLatency && l.us == LimitUs();
+        return (held ? FG_PACER_HELD : 0) | (on && !isDead && !bad ? FG_PACER_GENERATING : 0);
     }
 
     // Main thread, start of every frame: a fresh index, the Reflex sleep, SIMULATION_START (Reflex guide: sleep at the
@@ -517,14 +552,19 @@ struct ProviderStreamline : IFgProvider
     // once). ReflexApply only talks to SL when the mode or the cap changes.
     unsigned FrameBegin(bool pace)
     {
-        if (!proxy || !mainPacing) return 0;
+        if (!proxy) return 0;
+        if (!mainPacing) {
+            if (InterlockedExchange(&needLlRefresh, 0) || (++llCheck % 60 == 0)) RefreshLowLatency();
+            return 0;
+        }
         paced = pace ? 1 : 0;
         if (pace) ReflexApply(sl::ReflexMode::eLowLatency, LimitUs());
         else ReflexApply(sl::ReflexMode::eOff, 0);
         unsigned idx = (unsigned)InterlockedIncrement(&g_sl.frameIdx);
         sl::FrameToken* t = Tok(idx);
         if (!t) return 0;
-        g_sl.reflexSleep(*t);
+        const sl::Result sr = g_sl.reflexSleep(*t);
+        if (sr != sl::Result::eOk || (pace && (++llCheck % 60 == 0))) RefreshLowLatency();
         g_sl.marker(sl::PCLMarker::eSimulationStart, *t);
         return idx;
     }
@@ -541,13 +581,12 @@ struct ProviderStreamline : IFgProvider
     // IssueOptions turns it back on; eRetainResourcesWhenOff keeps the toggle free of reallocation.
     void Idle()
     {
-        if (!proxy || !isOn) return;
+        if (!proxy || !InterlockedCompareExchange(&isOn, 0, 0)) return;
         sl::DLSSGOptions o{};
         Options(o, (unsigned)sl::DLSSGMode::eOff);
         sl::ViewportHandle vp(0u);
         sl::Result r = g_sl.fgSetOptions(vp, o);
-        SlOptionsIssued();
-        if (SlTookEffect(r)) isOn = 0;
+        if (SlTookEffect(r)) { SlOptionsIssued(); InterlockedExchange(&isOn, 0); }
         FgLog("sl: DLSS-G eOff while no frames are prepared -> %d", (int)r);
     }
 
@@ -561,6 +600,7 @@ struct ProviderStreamline : IFgProvider
         st = sl::ReflexState();
         sl::Result r = g_sl.reflexGetState(st);
         if (!SlTookEffect(r)) { _snprintf_s(buf, cap, _TRUNCATE, "reflex: slReflexGetState %d", (int)r); return; }
+        InterlockedExchange(&lowLatencyAvail, st.lowLatencyAvailable ? 1 : 0);
         unsigned n = 0;
         double sim = 0, toPresent = 0, toGpuEnd = 0, gpu = 0;
         for (int i = 0; i < sl::kReflexFrameReportCount; ++i) {
@@ -588,7 +628,7 @@ struct ProviderStreamline : IFgProvider
         if (f.epoch != epoch) return false;                // a block of another chain generation (the host drops these first)
         // SDK RESULTS: a provider whose inputs the SDK kept refusing, or whose Reflex low-latency mode was refused,
         // prepares nothing - the starvation watchdog sees it.
-        if (dead || g_sl.reflex.bad) return false;
+        if (InterlockedCompareExchange(&dead, 0, 0) || InterlockedCompareExchange(&g_sl.reflex.bad, 0, 0)) return false;
         // Main-thread pacing: this frame's index was opened by FrameBegin. None = the frame was fed before the pacer
         // started (the first one after an idle stretch): left unprepared, the host presents it the idle way. The same
         // index twice = a second prepare event inside one frame: one set of constants per index.
@@ -613,7 +653,7 @@ struct ProviderStreamline : IFgProvider
         fifo[tail++ % kTokens] = idx;
         if (!mainPacing) {
             // Render-thread pacing (diagnostic): the simulation is not reachable from here, SIMULATION_* bracket this event.
-            g_sl.reflexSleep(*t);
+            if (g_sl.reflexSleep(*t) != sl::Result::eOk) InterlockedExchange(&needLlRefresh, 1);
             g_sl.marker(sl::PCLMarker::eSimulationStart, *t);
             g_sl.marker(sl::PCLMarker::eSimulationEnd, *t);
         }
@@ -661,8 +701,8 @@ struct ProviderStreamline : IFgProvider
             FgCaptureFloats("sl.cameraUp", &c.cameraUp.x, 3);
             FgCaptureFloats("sl.cameraRight", &c.cameraRight.x, 3);
             FgCaptureFloats("sl.cameraFwd", &c.cameraFwd.x, 3);
-            FgCaptureNote("sl.near=%.9g far=%.9g fov=%.9g aspect=%.9g depthInverted=%d reset=%d frameIdx=%u mode=%d", c.cameraNear, c.cameraFar, c.cameraFOV,
-                          c.cameraAspectRatio, (int)c.depthInverted, (int)c.reset, idx, isOn);
+            FgCaptureNote("sl.near=%.9g far=%.9g fov=%.9g aspect=%.9g depthInverted=%d reset=%d frameIdx=%u mode=%ld", c.cameraNear, c.cameraFar, c.cameraFOV,
+                          c.cameraAspectRatio, (int)c.depthInverted, (int)c.reset, idx, InterlockedCompareExchange(&isOn, 0, 0));
         }
         sl::ViewportHandle vp(0u);
         sl::Result r = g_sl.setConstants(c, *t, vp);
@@ -689,8 +729,7 @@ struct ProviderStreamline : IFgProvider
         // frames in a row it is a provider that generates nothing while every counter says "prepared": dead from the
         // next Prepare on, where the starvation watchdog can see it.
         inputFails = inputBad ? inputFails + 1 : 0;
-        if (inputFails >= kInputFailMax && !dead) {
-            dead = 1;
+        if (inputFails >= kInputFailMax && InterlockedExchange(&dead, 1) == 0) {
             FgLog("sl: slSetConstants / slSetTagForFrame refused %u frames in a row (last %d) - provider FAILED for this chain: no frame is prepared any more", inputFails, (int)r);
         }
         return true;
@@ -731,11 +770,12 @@ struct ProviderStreamline : IFgProvider
         if (st.numFramesActuallyPresented > 1) { generated += st.numFramesActuallyPresented - 1; FgPresentedAdd((int)st.numFramesActuallyPresented - 1); }
         if ((unsigned)st.status != lastStatus) { lastStatus = (unsigned)st.status; FgLog("sl: DLSSGStatus 0x%X (2=Reflex not detected, 8=constants invalid, 16=GetCurrentBackBufferIndex not called)", lastStatus); }
         // Independent evidence: the real child chain's DXGI PresentCount counts DLSS-G's own presents (real + generated).
-        if (frames <= 3 || frames % 300 == 0) {
+        // Periodic 300-frame polling + fflush is gated behind RENDERFORGE_SL_VERBOSE=1 to keep Present I/O-free.
+        if (frames <= 3 || (g_sl.verbose && frames % 300 == 0)) {
             DXGI_FRAME_STATISTICS fs = {};
             HRESULT hr = proxy->GetFrameStatistics(&fs);
-            FgLog("sl: frame %u (token %u): presented=%u status=0x%X mode=%d dxgiPresentCount=%u (hr 0x%08X) generated=%lld", frames, cur,
-                  st.numFramesActuallyPresented, (unsigned)st.status, isOn, fs.PresentCount, (unsigned)hr, generated);
+            FgLog("sl: frame %u (token %u): presented=%u status=0x%X mode=%ld dxgiPresentCount=%u (hr 0x%08X) generated=%lld", frames, cur,
+                  st.numFramesActuallyPresented, (unsigned)st.status, InterlockedCompareExchange(&isOn, 0, 0), fs.PresentCount, (unsigned)hr, generated);
         }
     }
 
@@ -746,14 +786,13 @@ struct ProviderStreamline : IFgProvider
     // slDLSSGSetOptions() call" once - the line below says so - and the later call (eOff) is the one that stands.
     bool Off()
     {
-        if (!proxy || !isOn) return true;
+        if (!proxy || !InterlockedCompareExchange(&isOn, 0, 0)) return true;
         if (SlOptionsIssuedThisFrame()) FgLog("sl: slDLSSGSetOptions(off) follows a set of the same Streamline frame (teardown before its Present) - a 'Repeated slDLSSGSetOptions' warning from Streamline is expected here");
         sl::DLSSGOptions o{};
         Options(o, (unsigned)sl::DLSSGMode::eOff);
         sl::ViewportHandle vp(0u);
         sl::Result r = g_sl.fgSetOptions(vp, o);
-        SlOptionsIssued();
-        if (SlTookEffect(r)) { isOn = 0; if (r != sl::Result::eOk) FgLog("sl: slDLSSGSetOptions(off) -> %d (eWarnOutOfVRAM: applied, DXGI budget exhausted)", (int)r); return true; }
+        if (SlTookEffect(r)) { SlOptionsIssued(); InterlockedExchange(&isOn, 0); if (r != sl::Result::eOk) FgLog("sl: slDLSSGSetOptions(off) -> %d (eWarnOutOfVRAM: applied, DXGI budget exhausted)", (int)r); return true; }
         FgLog("sl: slDLSSGSetOptions(off) %d", (int)r);
         return false;
     }
@@ -766,9 +805,9 @@ struct ProviderStreamline : IFgProvider
         if (!on) Off();
     }
 
-    // Main thread, chain detached; the host already released its proxy reference (FgHost.cpp DestroyChain). The
-    // proxy queue and factory go ONLY once DLSS-G is eOff: while it is on, it still presents on that queue. A refused
-    // eOff retains everything and the host retries next pump; `force` releases regardless (last resort).
+    // Main thread, chain detached; the host keeps its proxy reference across Destroy (ProxyOutlivesDestroy() == true)
+    // so Off() always runs on a live proxy swapchain and a refused Off() can be retried cleanly on the next pump.
+    // The proxy queue and factory go ONLY once DLSS-G is eOff; ReleaseGpu drops the final proxy ref right after.
     bool Destroy(bool force)
     {
         if (!Off() && !force) return false;
@@ -776,7 +815,7 @@ struct ProviderStreamline : IFgProvider
         proxy = NULL;
         if (queue) { queue->Release(); queue = NULL; }
         if (proxyFactory) { proxyFactory->Release(); proxyFactory = NULL; }
-        FgLog("sl: destroyed (%s, generated %lld, lastStatus 0x%X, frames %u)%s", g_sl.version, generated, lastStatus, frames, force && isOn ? " (forced with DLSS-G still on)" : "");
+        FgLog("sl: destroyed (%s, generated %lld, lastStatus 0x%X, frames %u)%s", g_sl.version, generated, lastStatus, frames, force && InterlockedCompareExchange(&isOn, 0, 0) ? " (forced with DLSS-G still on)" : "");
         Zero();                                          // Streamline itself stays up for the process
         return true;
     }

@@ -10,12 +10,30 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <string.h>
 #include <d3d12.h>
 #include "RenderforgeNative.h"
 #include "D3D12Debug.h"
 #include "unity/IUnityInterface.h"
 #include "unity/IUnityGraphicsD3D12.h"
+
+#ifndef RF_ATOMIC_DEFINED
+#define RF_ATOMIC_DEFINED
+template <typename T>
+struct RfAtomic
+{
+    std::atomic<T> v;
+    RfAtomic() noexcept : v{} {}
+    explicit RfAtomic(T x) noexcept : v(x) {}
+    RfAtomic(const RfAtomic&) = delete;
+    RfAtomic& operator=(const RfAtomic&) = delete;
+    T load() const noexcept { return v.load(std::memory_order_acquire); }
+    void store(T x) noexcept { v.store(x, std::memory_order_release); }
+    operator T() const noexcept { return load(); }
+    T operator=(T x) noexcept { store(x); return x; }
+};
+#endif
 
 // Set by UnityPluginLoad (RenderforgeNative.cpp) or Dlss_TestSetUnityD3D12, NULLed on kUnityGfxDeviceEventShutdown.
 // Never cached: read per use.
@@ -70,7 +88,8 @@ struct D3D12Ring
     UINT64* qCpu;
     double msPerTick;             // 1000 / GetTimestampFrequency, 0 until the first End()
     int stamped;                  // bitmask of the stamps already recorded into the open list
-    float copyInMs, evalMs, copyOutMs, ringWaitMs;
+    bool wantTimings;             // false on FG rings: skips query heap, readback buffer and per-frame QPC
+    RfAtomic<float> copyInMs, evalMs, copyOutMs, ringWaitMs;
 
     D3D12Ring() { Zero(); }
 
@@ -81,20 +100,28 @@ struct D3D12Ring
         fence = NULL; fenceVal = 0; submissions = 0;
         ringIdx = 0; recording = 0; waitEvent = NULL; failCode = 0;
         memset(states, 0, sizeof(states));
-        qheap = NULL; qbuf = NULL; qCpu = NULL; msPerTick = 0; stamped = 0;
-        copyInMs = evalMs = copyOutMs = ringWaitMs = 0;
+        qheap = NULL; qbuf = NULL; qCpu = NULL; msPerTick = 0; stamped = 0; wantTimings = false;
+        copyInMs = 0.0f; evalMs = 0.0f; copyOutMs = 0.0f; ringWaitMs = 0.0f;
+    }
+
+    static LONGLONG Qpf()
+    {
+        static LONGLONG freq = 0;
+        if (!freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq = f.QuadPart ? f.QuadPart : 1; }
+        return freq;
     }
 
     // The state array to fill for the submission currently being recorded (kStates entries).
     UnityGraphicsD3D12ResourceState* StateSlot() { return states[ringIdx]; }
 
-    void Attach(ID3D12Device* dev)
+    void Attach(ID3D12Device* dev, bool wantTimestamps = true)
     {
         device = dev;
+        wantTimings = wantTimestamps;
         // Every D3D12 object of ours carries a "Renderforge ..." name: a debug-layer message that names none of them
         // is not about our lists or resources (docs\DESIGN.md "Debug-layer attribution").
         if (device && !fence && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) && fence) fence->SetName(L"Renderforge ring fence");
-        if (device && !qheap) {
+        if (device && wantTimestamps && !qheap) {
             D3D12_QUERY_HEAP_DESC qd = {};
             qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
             qd.Count = kRing * kStamps;
@@ -131,7 +158,7 @@ struct D3D12Ring
         stamped |= 1 << k;
     }
 
-    static void Ema(float& a, float x) { a += (x - a) * (1.0f / 60.0f); }
+    static void Ema(RfAtomic<float>& a, float x) { float cur = a.load(); a.store(cur + (x - cur) * (1.0f / 60.0f)); }
 
     // Slot `i` has retired: fold its four timestamps into the EMAs.
     void ReadStamps(int i)
@@ -184,9 +211,8 @@ struct D3D12Ring
     {
         DWORD r = WaitOn(fence, submitted[i], waitMs);
         if (r != WAIT_OBJECT_0) return r;
-        IUnityGraphicsD3D12v5* unity = g_unityD3D12;
-        ID3D12Fence* ff = unity ? unity->GetFrameFence() : NULL;
         if (!unityVal[i]) return WAIT_OBJECT_0;
+        ID3D12Fence* ff = RfUnityD3D12FrameFence();
         if (!ff) return WAIT_FAILED;
         if (waitMs && ff->GetCompletedValue() < unityVal[i])
             RfDbg::Log("REUSE slot=%d: own fence %llu retired but Unity frame fence %llu < %llu - waiting",
@@ -215,8 +241,7 @@ struct D3D12Ring
     // Present hook (FgHost.cpp ServeQuiescent). From any other thread it covers what was queued, no more.
     bool DrainQueue(DWORD waitMs = kFenceWaitMs)
     {
-        IUnityGraphicsD3D12v5* unity = g_unityD3D12;
-        ID3D12CommandQueue* q = unity ? unity->GetCommandQueue() : NULL;
+        ID3D12CommandQueue* q = RfUnityD3D12Queue();
         if (!q || !fence || trackingLost) return false;
         if (FAILED(q->Signal(fence, fenceVal + 1))) return false;
         ++fenceVal;
@@ -229,17 +254,17 @@ struct D3D12Ring
     // other (fenceVal), so later waits of this ring stay correct either way.
     bool SignalDone(unsigned spinUs = 200)
     {
-        IUnityGraphicsD3D12v5* unity = g_unityD3D12;
-        ID3D12CommandQueue* q = unity ? unity->GetCommandQueue() : NULL;
+        ID3D12CommandQueue* q = RfUnityD3D12Queue();
         if (!q || !fence || trackingLost) return false;
         if (FAILED(q->Signal(fence, fenceVal + 1))) return false;
         ++fenceVal;
-        LARGE_INTEGER f, t0, t;
-        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+        const LONGLONG freq = Qpf();
+        LARGE_INTEGER t0, t;
+        QueryPerformanceCounter(&t0);
         for (;;) {
             if (fence->GetCompletedValue() >= fenceVal) return true;
             QueryPerformanceCounter(&t);
-            if ((t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart >= (LONGLONG)spinUs) return false;
+            if ((t.QuadPart - t0.QuadPart) * 1000000 / freq >= (LONGLONG)spinUs) return false;
             YieldProcessor();
         }
     }
@@ -261,14 +286,19 @@ struct D3D12Ring
     // Returns an open, recording DIRECT command list, or NULL with failCode set.
     ID3D12GraphicsCommandList* Begin()
     {
-        if (!device || !g_unityD3D12 || recording || trackingLost) { failCode = DLSS_ERR_NO_CONTEXT; return NULL; }
+        if (!device || !g_unityD3D12 || !fence || recording || trackingLost) { failCode = DLSS_ERR_NO_CONTEXT; return NULL; }
         int i = ringIdx;
         // An in-flight allocator must never be reset: on timeout/failure leave the slot alone and bail.
-        LARGE_INTEGER t0, t1, qpf;
-        QueryPerformanceCounter(&t0);
-        DWORD w = WaitSlot(i);
-        QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&qpf);
-        Ema(ringWaitMs, (float)((t1.QuadPart - t0.QuadPart) * 1000.0 / (double)qpf.QuadPart));
+        DWORD w;
+        if (wantTimings) {
+            LARGE_INTEGER t0, t1;
+            QueryPerformanceCounter(&t0);
+            w = WaitSlot(i);
+            QueryPerformanceCounter(&t1);
+            Ema(ringWaitMs, (float)((t1.QuadPart - t0.QuadPart) * 1000.0 / (double)Qpf()));
+        } else {
+            w = WaitSlot(i);
+        }
         if (w != WAIT_OBJECT_0) { failCode = DLSS_ERR_FENCE_TIMEOUT; return NULL; }
         ReadStamps(i);
         if (!alloc[i] || !list[i]) {
@@ -296,14 +326,14 @@ struct D3D12Ring
         if (!recording) return false;
         int i = ringIdx;
         IUnityGraphicsD3D12v5* unity = g_unityD3D12;
-        FinishStamps(i, unity ? unity->GetCommandQueue() : NULL);
+        ID3D12CommandQueue* q = RfUnityD3D12Queue();
+        FinishStamps(i, q);
         recording = 0;
         ringIdx = (ringIdx + 1) % kRing;
         if (FAILED(list[i]->Close()) || !unity) return false;
         unityVal[i] = unity->ExecuteCommandList(list[i], stateCount, stateCount ? states[i] : NULL);
-        ID3D12CommandQueue* q = unity->GetCommandQueue();
         if (++submissions <= 16 && RfDbg::On()) {
-            ID3D12Fence* ff = unity->GetFrameFence();
+            ID3D12Fence* ff = RfUnityD3D12FrameFence();
             RfDbg::Log("submit #%llu slot=%d states=%d unityRet=%llu unityNext=%llu unityDone=%llu own=%llu",
                        (unsigned long long)submissions, i, stateCount, (unsigned long long)unityVal[i],
                        (unsigned long long)unity->GetNextFrameFenceValue(), (unsigned long long)(ff ? ff->GetCompletedValue() : 0),

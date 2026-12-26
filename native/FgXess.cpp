@@ -36,8 +36,8 @@
 // the simulation thread while other threads mark is the shape the guide itself describes. xellSleep and
 // xellSetSleepMode exclude each other through SleepGate: a state word, not a lock held across the sleep.
 //
-// UI: XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS with UI composition enabled (guide :531-535, :602-605, :623): the
-// SDK interpolates the hud-less colour and extracts the HUD from the composed back buffer it already holds. Inputs are
+// UI: XEFG_SWAPCHAIN_UI_MODE_AUTO with UI composition enabled (guide :531-535, :602-623): the SDK uses HUD-less
+// composition whenever HUDLESS_COLOR is tagged and falls back to back-buffer interpolation when hudless is absent.
 // the upscaler's shim-owned twins (D3D12Owned.h, all resting in COMMON): hud-less = owned `out` (same format/size as
 // the back buffer, guide :571-572, :860), depth/mv at render res (guide :798 "same resourceSize"). Tagged
 // XEFG_SWAPCHAIN_RV_ONLY_NOW with incomingState COMMON (the SDK barriers from/to it, guide :763-764) on the prep
@@ -183,7 +183,7 @@ struct ProviderXess : IFgProvider
     // it from Quiescent() and records it in `appliedUs` (-1 = no xellSetSleepMode on this context yet).
     volatile LONG           wantUs;
     volatile LONG           appliedUs;
-    int                     fgOn;          // xefgSwapChainSetEnabled(1) is in effect (pinned threads only)
+    volatile LONG           fgOn;          // xefgSwapChainSetEnabled(1) is in effect (atomic: read by main-thread PacerState)
     // Marker bookkeeping (OpenSkipped): the highest id with SIMULATION_END (main thread), the highest id whose
     // prepare event has run (a pinned thread, PrepareDone), the ids of frames nothing was fed in (main thread), the
     // highest id whose PRESENT_START is out, and the ids of skipped frames whose PRESENT_END waits for the Present
@@ -258,11 +258,16 @@ struct ProviderXess : IFgProvider
         xefg_swapchain_properties_t props = {};
         r = xefgSwapChainGetProperties(fg, &props);
         const bool measured = XefgOk(r) && props.maxSupportedInterpolations;
-        maxInterp = measured ? props.maxSupportedInterpolations : 1;
-        if (measured) g_maxInterp = maxInterp;                    // a failed query is not a measurement: asked again next time
-        caps = CapsFor(maxInterp);
+        if (measured) g_maxInterp = props.maxSupportedInterpolations;
+        maxInterp = g_maxInterp;
+        caps = maxInterp ? CapsFor(maxInterp) : 0u;
         FgLog("xess: maxSupportedInterpolations=%u (rc %d) -> caps 0x%X", maxInterp, (int)r, caps);
-        if (s.multiplier - 1 > maxInterp) { FgLog("xess: %ux asked, %ux supported", s.multiplier, maxInterp + 1); return Fail(FG_ERR_UNSUPPORTED_MULTIPLIER); }
+        if (!maxInterp) {
+            if (s.multiplier - 1 > 1) { FgLog("xess: %ux asked without measured caps (rc %d)", s.multiplier, (int)r); return Fail(FG_ERR_PROVIDER_FAILED); }
+        } else if (s.multiplier - 1 > maxInterp) {
+            FgLog("xess: %ux asked, %ux supported", s.multiplier, maxInterp + 1);
+            return Fail(FG_ERR_UNSUPPORTED_MULTIPLIER);
+        }
 
         HWND child = FgHostChildHwnd(s);
         if (!child) { FgLog("xess: no child hwnd - XeSS-FG needs its own HWND swapchain"); return Fail(FG_ERR_NO_SWAPCHAIN); }
@@ -271,7 +276,7 @@ struct ProviderXess : IFgProvider
         ip.pApplicationSwapChain = NULL;                          // xefg_swapchain_d3d12.h:212 - the SDK creates the chain
         ip.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH;   // reversed Z, as FgFrame.proj maps it (Fg.h)
         ip.maxInterpolatedFrames = s.multiplier - 1;
-        ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS;
+        ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;                  // HUD-less is optional in AUTO (required in BACKBUFFER_HUDLESS)
         DXGI_SWAP_CHAIN_DESC1 d = s.desc;                         // FLIP_DISCARD, app format/size, >= 3 buffers, flags 0
         d.Scaling = DXGI_SCALING_STRETCH;
         d.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
@@ -288,7 +293,7 @@ struct ProviderXess : IFgProvider
         // chain turns low latency on at the host's quiescent point, and frame generation right behind it.
 
         *out = proxy;
-        FgLog("xess: proxy swapchain %p on child hwnd %p, display %ux%u fmt %u, interpolated=%u, ui=backbuffer_hudless",
+        FgLog("xess: proxy swapchain %p on child hwnd %p, display %ux%u fmt %u, interpolated=%u, ui=auto",
               (void*)proxy, (void*)child, outW, outH, (unsigned)backFmt, ip.maxInterpolatedFrames);
         return FG_OK;
     }
@@ -349,15 +354,19 @@ struct ProviderXess : IFgProvider
     // (Quiescent's own reset only ran when another reason brought the host there: `sdkFails=1/0/0` stayed for good.)
     bool WantsQuiescent()
     {
-        if (!ll || !fg || dead) return false;
-        if (wantUs == appliedUs) { modeFails = 0; return enabled && !fgOn; }
+        if (!ll || !fg || InterlockedCompareExchange(&dead, 0, 0)) return false;
+        if (InterlockedCompareExchange(&wantUs, 0, 0) == InterlockedCompareExchange(&appliedUs, 0, 0)) {
+            modeFails = 0;
+            return enabled && !InterlockedCompareExchange(&fgOn, 0, 0);
+        }
         return true;
     }
     bool Quiescent()
     {
-        if (!ll || !fg || dead) return true;
+        if (!ll || !fg || InterlockedCompareExchange(&dead, 0, 0)) return true;
         const LONG us = InterlockedCompareExchange(&wantUs, 0, 0);
-        if (us != appliedUs) {
+        const LONG curApplied = InterlockedCompareExchange(&appliedUs, 0, 0);
+        if (us != curApplied) {
             if (!SleepGate::EnterMode(kSleepWaitMs)) {
                 if (modeDeferred++ % 64 == 0) FgLog("xess: XeLL sleep mode (cap %ld us) deferred - a thread stayed inside xellSleep for %d ms", us, (int)kSleepWaitMs);
                 return false;
@@ -374,7 +383,7 @@ struct ProviderXess : IFgProvider
                 // stays in wantUs. False = the host tries this point again kQuiesceRetry presents later.
                 ++modeFails;
                 FgLog("xess: xellSetSleepMode(low latency, cap %ld us) REFUSED %d (%d of %d in a row) - mode unchanged (applied %ld), frame generation %s", us, (int)lr,
-                      modeFails, (int)kSdkFailMax, appliedUs, fgOn ? "stays as it is" : "stays off");
+                      modeFails, (int)kSdkFailMax, curApplied, InterlockedCompareExchange(&fgOn, 0, 0) ? "stays as it is" : "stays off");
                 if (modeFails >= kSdkFailMax) GiveUp("xellSetSleepMode", (int)lr);
                 return false;
             }
@@ -385,7 +394,7 @@ struct ProviderXess : IFgProvider
         // The cap wanted IS the accepted one (a refused change was taken back): nothing stands refused, so the run of
         // refusals is over - "in a row" must not add up across cap changes into GiveUp.
         else modeFails = 0;
-        if (enabled && !fgOn && !EnableFg()) return false;
+        if (enabled && !InterlockedCompareExchange(&fgOn, 0, 0) && !EnableFg()) return false;
         return true;
     }
 
@@ -401,8 +410,8 @@ struct ProviderXess : IFgProvider
             return false;
         }
         enableFails = 0;
-        fgOn = 1;
-        FgLog("xess: frame generation on (behind the XeLL sleep mode, cap %ld us) -> %d", appliedUs, (int)r);
+        InterlockedExchange(&fgOn, 1);
+        FgLog("xess: frame generation on (behind the XeLL sleep mode, cap %ld us) -> %d", InterlockedCompareExchange(&appliedUs, 0, 0), (int)r);
         return true;
     }
 
@@ -483,8 +492,9 @@ struct ProviderXess : IFgProvider
             submit += (double)(e.m_render_submit_end_ts - e.m_render_submit_start_ts);
         }
         double k = n ? 1.0 / (1000000.0 * n) : 0.0;
-        _snprintf_s(buf, cap, _TRUNCATE, "xell: frames=%u simMs=%.2f simToPresentEndMs=%.2f renderSubmitMs=%.2f minimumIntervalUs=%ld wantUs=%ld fgOn=%d dead=%ld sdkFails=%d/%d/%d markFails=%ld pacing=%s",
-                    n, sim * k, toPresent * k, submit * k, appliedUs, wantUs, fgOn, dead, modeFails, enableFails, inputFails, (long)g_markFails, mainPacing ? "main" : "render");
+        _snprintf_s(buf, cap, _TRUNCATE, "xell: frames=%u simMs=%.2f simToPresentEndMs=%.2f renderSubmitMs=%.2f minimumIntervalUs=%ld wantUs=%ld fgOn=%ld dead=%ld sdkFails=%d/%d/%d markFails=%ld pacing=%s",
+                    n, sim * k, toPresent * k, submit * k, InterlockedCompareExchange(&appliedUs, 0, 0), InterlockedCompareExchange(&wantUs, 0, 0),
+                    InterlockedCompareExchange(&fgOn, 0, 0), InterlockedCompareExchange(&dead, 0, 0), modeFails, enableFails, inputFails, (long)g_markFails, mainPacing ? "main" : "render");
         if (g_sleepFails) { const size_t at = strlen(buf); _snprintf_s(buf + at, cap - at, _TRUNCATE, " sleepFails=%ld", (long)g_sleepFails); }
     }
 
@@ -499,7 +509,7 @@ struct ProviderXess : IFgProvider
         // Frame generation is not on yet: the chain's first Present switches it on behind the XeLL sleep mode
         // (Quiescent). Nothing is tagged to a disabled chain; the frame goes out the idle way, its id is closed there.
         // The same for a provider the SDK kept refusing (GiveUp): the watchdog sees a chain that prepares nothing.
-        if (!fgOn || !enabled || dead) return false;
+        if (!InterlockedCompareExchange(&fgOn, 0, 0) || !enabled || InterlockedCompareExchange(&dead, 0, 0)) return false;
         // Main-thread pacing: this frame's id was opened by FrameBegin. None = the frame was fed before the pacer started
         // (the first one after an idle stretch): left unprepared, the host presents it the idle way. The same id twice =
         // a second prepare event inside one frame.
@@ -602,9 +612,9 @@ struct ProviderXess : IFgProvider
     // caller's limiter stays on until the SDK's answer arrives. GENERATING: xefgSwapChainSetEnabled(1) was accepted.
     int PacerState()
     {
-        if (!ll || dead) return 0;
+        if (!ll || InterlockedCompareExchange(&dead, 0, 0)) return 0;
         const LONG want = InterlockedCompareExchange(&wantUs, 0, 0);
-        return (want > 0 && InterlockedCompareExchange(&appliedUs, 0, 0) == want ? FG_PACER_HELD : 0) | (fgOn ? FG_PACER_GENERATING : 0);
+        return (want > 0 && InterlockedCompareExchange(&appliedUs, 0, 0) == want ? FG_PACER_HELD : 0) | (InterlockedCompareExchange(&fgOn, 0, 0) ? FG_PACER_GENERATING : 0);
     }
 
     // Main thread with the chain pinned (FgHost.cpp ApplyEnabled) or detached and unpinned (DestroyChain). Off goes out
@@ -622,10 +632,10 @@ struct ProviderXess : IFgProvider
         if (!on) {
             enableFails = 0;                               // the "on" request is withdrawn: its run of refusals ends with it
             const xefg_swapchain_result_t r = xefgSwapChainSetEnabled(fg, 0u);   // thread-safe (guide :1098-1107)
-            if (XefgOk(r)) fgOn = 0;
-            else FgLog("xess: xefgSwapChainSetEnabled(0) REFUSED %d - the SDK still has frame generation on (fgOn %d); nothing is fed to it", (int)r, fgOn);
+            if (XefgOk(r)) InterlockedExchange(&fgOn, 0);
+            else FgLog("xess: xefgSwapChainSetEnabled(0) REFUSED %d - the SDK still has frame generation on (fgOn %ld); nothing is fed to it", (int)r, InterlockedCompareExchange(&fgOn, 0, 0));
         }
-        else if (appliedUs >= 0 && !fgOn && !dead) EnableFg();
+        else if (InterlockedCompareExchange(&appliedUs, 0, 0) >= 0 && !InterlockedCompareExchange(&fgOn, 0, 0) && !InterlockedCompareExchange(&dead, 0, 0)) EnableFg();
     }
 
     // Main thread, chain detached. The host has already released its proxy reference (FgHost.cpp DestroyChain):
@@ -633,15 +643,17 @@ struct ProviderXess : IFgProvider
     // handles are retained (XeLL after XeSS-FG, guide :1080) and the host retries on its next pump.
     bool Destroy(bool force)
     {
+        bool fgGone = true;
         if (fg) {
             xefg_swapchain_result_t r = xefgSwapChainDestroy(fg);
             if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                 FgLog("xess: xefgSwapChainDestroy %d%s", (int)r, force ? " - forced, handles leaked" : " - retained");
                 if (!force) return false;
+                fgGone = false;
             }
             fg = NULL;
         }
-        if (ll && !force) {
+        if (ll && fgGone) {
             const xell_result_t lr = xellDestroyContext(ll);
             if (lr != XELL_RESULT_SUCCESS) FgLog("xess: xellDestroyContext %d - the XeLL context is leaked", (int)lr);
         }
