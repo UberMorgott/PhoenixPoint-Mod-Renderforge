@@ -15,8 +15,7 @@ extend-exclude = [
 extend-ignore-identifiers-re = ["(?i)\\blod"]
 
 [default.extend-identifiers]
-MirzaBeig = "MirzaBeig"   # vendor namespace of the game's FX pack (MirzaBeig.ParticleSystems.Rotator)
-Equipments = "Equipments" # game property TacticalActor.Equipments
+MirzaBeig = "MirzaBeig"       # vendor namespace of the game's FX pack (MirzaBeig.ParticleSystems.Rotator)
 
 [default.extend-words]
 LOD = "LOD"
@@ -27,5 +26,8 @@ PN = "PN"
 ba = "ba"
 afe = "afe"
 Fo = "Fo"
-mis = "mis"            # prefix in probes/plans (mis-)
-Managment = "Managment"  # game class UIStateModManagment
+mis = "mis"                   # prefix in probes/plans (mis-)
+Managment = "Managment"       # game class UIStateModManagment
+Equipments = "Equipments"     # game property TacticalActor/InterceptionAircraft.Equipments
+equipments = "equipments"     # local matching game property Equipments
+Navigatable = "Navigatable"   # game property GeoSite.Navigatable
