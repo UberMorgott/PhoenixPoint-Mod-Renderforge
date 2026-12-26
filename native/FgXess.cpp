@@ -173,9 +173,9 @@ struct ProviderXess : IFgProvider
     unsigned                modeDeferred;  // sleep-mode changes put off because the sleeping thread did not leave xellSleep (log throttle)
     enum { kSleepWaitMs = 100 };           // the longest Quiescent waits for the sleeping thread to leave xellSleep
     // SDK refusals in a row (file header SDK RESULTS; pinned threads only): xellSetSleepMode, xefgSwapChainSetEnabled(1),
-    // Prepares whose tags / constants the SDK refused. `dead`: one of them reached its limit.
-    enum { kSdkFailMax = 8, kInputFailMax = 120 };
-    int                     modeFails, enableFails, inputFails, inputBad;
+    // Prepares whose tags / constants the SDK refused, and Presents whose SetPresentId / frameGenResult errored.
+    enum { kSdkFailMax = 8, kInputFailMax = 120, kGenFailMax = 30 };
+    int                     modeFails, enableFails, inputFails, inputBad, genFails, setIdFailed, lastReset;
     volatile LONG           dead;
     unsigned                epoch;         // the host's chain generation this provider was created for (FgSetup::epoch)
     // XeLL sleep mode: low latency on + minimumIntervalUs for the PRESENTED rate (XeLL halves the rendered rate itself
@@ -204,7 +204,7 @@ struct ProviderXess : IFgProvider
         for (int i = 0; i < kOpen; ++i) unfedId[i] = 0;
         fg = NULL; ll = NULL; proxy = NULL; backFmt = DXGI_FORMAT_UNKNOWN; outW = outH = 0; caps = 0; maxInterp = 0;
         enabled = 0; lastRc = 0; nextId = 0; presentId = 0; mainPacing = 1; marked = 1; generated = 0; warned = 0; version[0] = 0; wantUs = 0; appliedUs = -1; fgOn = 0; modeDeferred = 0;
-        modeFails = enableFails = inputFails = inputBad = 0; dead = 0; epoch = 0;
+        modeFails = enableFails = inputFails = inputBad = genFails = setIdFailed = lastReset = 0; dead = 0; epoch = 0;
     }
 
     // Pinned threads. The provider failed for good: nothing more is asked of the SDK for this chain except its teardown.
@@ -217,6 +217,7 @@ struct ProviderXess : IFgProvider
     int Id() const { return FG_PROVIDER_XESS; }
     unsigned Caps() const { return caps; }
     const char* Name() const { return "xess"; }
+    bool Dead() { return InterlockedCompareExchange(&dead, 0, 0) != 0; }
 
     // Create failed: the host never took the proxy reference, so drop it here (Destroy needs refcount 0). Caps survive
     // so the host can grey the refused multiplier.
@@ -263,7 +264,7 @@ struct ProviderXess : IFgProvider
         caps = maxInterp ? CapsFor(maxInterp) : 0u;
         FgLog("xess: maxSupportedInterpolations=%u (rc %d) -> caps 0x%X", maxInterp, (int)r, caps);
         if (!maxInterp) {
-            if (s.multiplier - 1 > 1) { FgLog("xess: %ux asked without measured caps (rc %d)", s.multiplier, (int)r); return Fail(FG_ERR_PROVIDER_FAILED); }
+            if (s.multiplier - 1 > 1) { FgLog("xess: %ux asked without measured caps (rc %d)", s.multiplier, (int)r); return Fail(FG_ERR_CAPS_UNAVAILABLE); }
         } else if (s.multiplier - 1 > maxInterp) {
             FgLog("xess: %ux asked, %ux supported", s.multiplier, maxInterp + 1);
             return Fail(FG_ERR_UNSUPPORTED_MULTIPLIER);
@@ -533,6 +534,7 @@ struct ProviderXess : IFgProvider
         }
         marked = 0;
         inputBad = 0;
+        lastReset = f.reset != 0;
         startedId[presentId % kOpen] = presentId;
         Mark(ll, presentId, XELL_RENDERSUBMIT_START);
 
@@ -574,7 +576,12 @@ struct ProviderXess : IFgProvider
     {
         if (!fg) return 0;
         const xefg_swapchain_result_t r = xefgSwapChainSetPresentId(fg, presentId);
-        if (!XefgOk(r)) { lastRc = (int)r; if (warned < 8) { ++warned; FgLog("xess: SetPresentId(%u) %d - this Present is not matched to its tags", presentId, (int)r); } }
+        setIdFailed = !XefgOk(r) ? 1 : 0;
+        if (setIdFailed) {
+            lastRc = (int)r;
+            if (!lastReset && ++genFails >= kGenFailMax) GiveUp("xefgSwapChainSetPresentId", (int)r);
+            if (warned < 8) { ++warned; FgLog("xess: SetPresentId(%u) %d - this Present is not matched to its tags", presentId, (int)r); }
+        }
         return 0;
     }
 
@@ -595,9 +602,16 @@ struct ProviderXess : IFgProvider
         EndSkipped();
         if (marked == 1) { marked = 2; Mark(ll, presentId, XELL_PRESENT_END); if (mainPacing && presentId > closedId) closedId = presentId; }
         xefg_swapchain_present_status_t st = {};
-        if (xefgSwapChainGetLastPresentStatus(fg, &st) != XEFG_SWAPCHAIN_RESULT_SUCCESS) return;
+        if (xefgSwapChainGetLastPresentStatus(fg, &st) != XEFG_SWAPCHAIN_RESULT_SUCCESS) { setIdFailed = 0; return; }
         lastRc = (int)st.frameGenResult;
         if (st.framesPresented > 1) { generated += st.framesPresented - 1; FgPresentedAdd((int)st.framesPresented - 1); }  // the host counts the real one
+        if (!setIdFailed) {
+            if (XefgOk(st.frameGenResult)) genFails = 0;
+            else if (!lastReset && st.frameGenResult != XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
+                if (++genFails >= kGenFailMax) GiveUp("xefgSwapChain frameGenResult", (int)st.frameGenResult);
+            }
+        }
+        setIdFailed = 0;
         if (st.frameGenResult != XEFG_SWAPCHAIN_RESULT_SUCCESS && warned < 8) { ++warned; FgLog("xess: frameGenResult %d (presented %u, enabled %u)", (int)st.frameGenResult, st.framesPresented, st.isFrameGenEnabled); }
     }
 
@@ -631,6 +645,7 @@ struct ProviderXess : IFgProvider
         if (!fg) return;
         if (!on) {
             enableFails = 0;                               // the "on" request is withdrawn: its run of refusals ends with it
+            genFails = 0;
             const xefg_swapchain_result_t r = xefgSwapChainSetEnabled(fg, 0u);   // thread-safe (guide :1098-1107)
             if (XefgOk(r)) InterlockedExchange(&fgOn, 0);
             else FgLog("xess: xefgSwapChainSetEnabled(0) REFUSED %d - the SDK still has frame generation on (fgOn %ld); nothing is fed to it", (int)r, InterlockedCompareExchange(&fgOn, 0, 0));

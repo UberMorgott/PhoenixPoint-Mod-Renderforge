@@ -197,15 +197,16 @@ struct Device11 : IDevice
 
         // NGX and Unity share this immediate context. Preserve OM RTV/DSV and every CS slot we touch, then release Get refs.
         // Unbind OM render targets around CS dispatch so reading colorRT as SRV (or writing outRT as UAV) never hits a
-        // D3D11 RTV/SRV hazard (which silently substitutes NULL SRV).
+        // D3D11 RTV/SRV hazard (which silently substitutes NULL SRV), while keeping any bound PS UAVs intact.
         // Do not zero-init oldClasses[256] (2 KB/frame): CSGetShader writes oldClassCount (0 when unused).
         ID3D11RenderTargetView* oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
         ID3D11DepthStencilView* oldDsv = NULL;
         ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, &oldDsv);
-        bool hadOm = oldDsv != NULL;
-        for (UINT i = 0; !hadOm && i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-            if (oldRtvs[i]) hadOm = true;
-        if (hadOm) ctx->OMSetRenderTargets(0, NULL, NULL);
+        UINT numRtvs = 0;
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            if (oldRtvs[i]) numRtvs = i + 1;
+        bool hadOm = oldDsv != NULL || numRtvs > 0;
+        if (hadOm) ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, NULL, NULL, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, NULL, NULL);
 
         ID3D11ComputeShader* oldCs = NULL; ID3D11ClassInstance* oldClasses[256]; UINT oldClassCount = 256;
         ID3D11Buffer* oldCb = NULL; ID3D11SamplerState* oldSampler = NULL;
@@ -231,7 +232,7 @@ struct Device11 : IDevice
         ctx->CSSetSamplers(0, 1, &oldSampler);
         ctx->CSSetShaderResources(0, 1, &oldSrv);
         ctx->CSSetUnorderedAccessViews(0, 1, &oldUav, NULL);
-        if (hadOm) ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs, oldDsv);
+        if (hadOm) ctx->OMSetRenderTargetsAndUnorderedAccessViews(numRtvs, oldRtvs, oldDsv, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, NULL, NULL);
         for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
             if (oldRtvs[i]) oldRtvs[i]->Release();
         if (oldDsv) oldDsv->Release();

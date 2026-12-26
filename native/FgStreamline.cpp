@@ -328,6 +328,7 @@ struct ProviderStreamline : IFgProvider
     unsigned Caps() const { return caps; }
     const char* Name() const { return "dlss"; }
     ID3D12CommandQueue* PresentQueue() { return queue; }
+    bool Dead() { return InterlockedCompareExchange(&dead, 0, 0) != 0; }
     // DLSS-G must be eOff before the proxy swapchain is released (DLSS_G.md:745-748): keep the host's proxy ref alive
     // until Destroy() confirms Off() succeeded so a failed Off() never leaves Destroy() calling Off() on a dead proxy.
     bool ProxyOutlivesDestroy() { return true; }
@@ -381,16 +382,15 @@ struct ProviderStreamline : IFgProvider
         DXGI_SWAP_CHAIN_DESC1 d = s.desc;               // FLIP_DISCARD, app format/size, >= 3 buffers
         d.Scaling = DXGI_SCALING_STRETCH;
         d.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
-        // DLSS-G's present path calls SetMaximumFrameLatency on the real chain (sl.log swapChainData.cpp:471
-        // throttleFlipQueue) and presents with tearing when it can: both are DXGI_ERROR_INVALID_CALL on a chain
-        // created without these flags (measured: the first proxy Present failed with 0x887A0001 on flags 0).
+        // Streamline 2.14.16 disables its own flip-queue cap when FRAME_LATENCY_WAITABLE_OBJECT is set without the app
+        // servicing the waitable handle (sl.log warning). Keep ALLOW_TEARING only so Streamline's queue cap stays active.
         BOOL tearing = FALSE;
         IDXGIFactory5* f5 = NULL;
         if (SUCCEEDED(s.factory->QueryInterface(__uuidof(IDXGIFactory5), (void**)&f5))) {
             if (FAILED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing)))) tearing = FALSE;
             f5->Release();
         }
-        d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        d.Flags = tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
         IDXGISwapChain1* sc1 = NULL;
         hr = proxyFactory->CreateSwapChainForHwnd(queue, child, &d, NULL, NULL, &sc1);
         if (FAILED(hr) || !sc1) { FgLog("sl: proxy CreateSwapChainForHwnd 0x%08X on child %p", (unsigned)hr, (void*)child); return Fail(FG_ERR_NO_SWAPCHAIN); }
@@ -406,14 +406,14 @@ struct ProviderStreamline : IFgProvider
         r = g_sl.fgGetState(vp, st, NULL);
         // eWarnOutOfVRAM answers the query all the same (SlTookEffect). A query that failed is not a measurement: the
         // value an earlier chain measured stands; if never measured, caps stay 0 and 3x/4x returns
-        // FG_ERR_PROVIDER_FAILED (never FG_ERR_UNSUPPORTED_MULTIPLIER) so transient failure never poisons session caps.
+        // FG_ERR_CAPS_UNAVAILABLE (retryable, never poisoning session caps or blocking 2x).
         const bool measured = SlTookEffect(r) && st.numFramesToGenerateMax;
         if (measured) g_sl.maxGen = st.numFramesToGenerateMax;
         const unsigned knownMax = g_sl.maxGen;
         caps = knownMax ? CapsFor(knownMax) : 0u;
         FgLog("sl: numFramesToGenerateMax=%u (rc %d, minWidthOrHeight %u, vsync %d) -> caps 0x%X", knownMax, (int)r, st.minWidthOrHeight, (int)st.bIsVsyncSupportAvailable, caps);
         if (!knownMax) {
-            if (framesToGen > 1) { FgLog("sl: %ux asked without measured caps (rc %d)", s.multiplier, (int)r); return Fail(FG_ERR_PROVIDER_FAILED); }
+            if (framesToGen > 1) { FgLog("sl: %ux asked without measured caps (rc %d)", s.multiplier, (int)r); return Fail(FG_ERR_CAPS_UNAVAILABLE); }
         } else if (framesToGen > knownMax) {
             FgLog("sl: %ux asked, %ux supported", s.multiplier, knownMax + 1);
             return Fail(FG_ERR_UNSUPPORTED_MULTIPLIER);

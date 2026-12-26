@@ -225,16 +225,20 @@ static int RunPostOnly11(const wchar_t* dllDir, const wchar_t* cwd, int fake)
     FillPattern(src, W, H);
     ID3D11Texture2D* color = MakeTexInit(dev, W, H, src.data(), D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
     ID3D11Texture2D* out   = MakeTex(dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    ID3D11Texture2D* psUavTex = MakeTex(dev, 4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_UNORDERED_ACCESS);
     ID3D11RenderTargetView* colorRtv = NULL;
+    ID3D11UnorderedAccessView* psUav = NULL;
     if (color && FAILED(dev->CreateRenderTargetView(color, NULL, &colorRtv))) { printf("CreateRenderTargetView(color) failed\n"); g_failed = 1; }
-    if (g_failed) { Dlss_Shutdown(); if (colorRtv) colorRtv->Release(); if (color) color->Release(); if (out) out->Release(); any->Release(); ctx->Release(); dev->Release(); return 1; }
+    if (psUavTex && FAILED(dev->CreateUnorderedAccessView(psUavTex, NULL, &psUav))) { printf("CreateUnorderedAccessView(psUavTex) failed\n"); g_failed = 1; }
+    if (g_failed) { Dlss_Shutdown(); if (psUav) psUav->Release(); if (psUavTex) psUavTex->Release(); if (colorRtv) colorRtv->Release(); if (color) color->Release(); if (out) out->Release(); any->Release(); ctx->Release(); dev->Release(); return 1; }
 
     RenderEventAndDataFn evd = (RenderEventAndDataFn)Dlss_GetRenderEventAndDataFunc();
     Dlss_Passthrough(1);
     int c = 0, e = 0, alive = 0;
 
-    // Bind color as an active OM RTV (Unity camera RT state): DispatchSharpen must avoid the D3D11 RTV/SRV hazard and restore OM.
-    ctx->OMSetRenderTargets(1, &colorRtv, NULL);
+    // Bind color as OM RTV0 AND a separate UAV at slot 1: DispatchSharpen must avoid the D3D11 RTV/SRV hazard and
+    // restore RTV0 without dropping PS UAV1.
+    ctx->OMSetRenderTargetsAndUnorderedAccessViews(1, &colorRtv, NULL, 1, 1, &psUav, NULL);
 
     // 1) Nothing enabled: the passthrough copy must reproduce the upload.
     void* slot = Dlss_GetFrameSlot();
@@ -263,10 +267,13 @@ static int RunPostOnly11(const wchar_t* dllDir, const wchar_t* cwd, int fake)
     if (!ReadBack(dev, ctx, out, W, H, graded)) g_failed = 1;
 
     ID3D11RenderTargetView* afterRtv = NULL;
-    ctx->OMGetRenderTargets(1, &afterRtv, NULL);
+    ID3D11UnorderedAccessView* afterUav = NULL;
+    ctx->OMGetRenderTargetsAndUnorderedAccessViews(1, &afterRtv, NULL, 1, 1, &afterUav);
     if (afterRtv != colorRtv) { printf("PostOnly OM RTV not restored (got %p, expect %p)\n", (void*)afterRtv, (void*)colorRtv); g_failed = 1; }
+    if (afterUav != psUav) { printf("PostOnly OM PS UAV1 dropped (got %p, expect %p)\n", (void*)afterUav, (void*)psUav); g_failed = 1; }
     if (afterRtv) afterRtv->Release();
-    ctx->OMSetRenderTargets(0, NULL, NULL);
+    if (afterUav) afterUav->Release();
+    ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, NULL, NULL, 0, 0, NULL, NULL);
     ctx->Flush();
 
     size_t copyDiff = DiffCount(plain, src), sharpDiff = DiffCount(sharpened, src);
@@ -282,7 +289,7 @@ static int RunPostOnly11(const wchar_t* dllDir, const wchar_t* cwd, int fake)
 
     Dlss_Passthrough(0);
     if (!Dlss_Shutdown()) { printf("Dlss_Shutdown failed (retained)\n"); g_failed = 1; }
-    colorRtv->Release(); color->Release(); out->Release(); any->Release();
+    psUav->Release(); psUavTex->Release(); colorRtv->Release(); color->Release(); out->Release(); any->Release();
     ctx->Release(); dev->Release();
     return g_failed ? 1 : 0;
 }
@@ -438,6 +445,160 @@ static int InitD3D12(void)
     return 0;
 }
 
+static unsigned short FloatToHalf(float f)
+{
+    unsigned u = 0; memcpy(&u, &f, 4);
+    unsigned s = (u >> 16) & 0x8000u;
+    int e = int((u >> 23) & 0xFFu) - 127 + 15;
+    unsigned m = u & 0x7FFFFFu;
+    if (e <= 0) return (unsigned short)s;
+    if (e >= 31) return (unsigned short)(s | 0x7C00u);
+    return (unsigned short)(s | ((unsigned)e << 10) | (m >> 13));
+}
+
+static float HalfToFloat(unsigned short h)
+{
+    unsigned s = ((unsigned)h & 0x8000u) << 16;
+    unsigned e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    unsigned u = 0;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else { int k = -14; while (!(m & 0x400u)) { m <<= 1; --k; } u = s | ((unsigned)(k + 127) << 23) | ((m & 0x3FFu) << 13); }
+    } else if (e == 31) u = s | 0x7F800000u | (m << 13);
+    else u = s | ((e + 112u) << 23) | (m << 13);
+    float f = 0; memcpy(&f, &u, 4);
+    return f;
+}
+
+static void UploadDarkRamp12(ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* mv, unsigned w, unsigned h)
+{
+    ID3D12Resource* res[3] = { color, depth, mv };
+    D3D12_RESOURCE_STATES rest[3] = { kColorRest, kDepthRest, kMvRest };
+    ID3D12Resource* up[3] = {};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[3] = {};
+    ID3D12CommandAllocator* al = NULL; ID3D12GraphicsCommandList* cl = NULL;
+    if (FAILED(g_dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al))) ||
+        FAILED(g_dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, NULL, IID_PPV_ARGS(&cl)))) {
+        printf("UploadDarkRamp12: cmd list failed\n"); g_failed = 1;
+        if (cl) cl->Release(); if (al) al->Release(); return;
+    }
+    D3D12_RESOURCE_BARRIER pre[3] = {}, post[3] = {};
+    UINT nb = 0;
+    for (int i = 0; i < 3; ++i) {
+        D3D12_RESOURCE_DESC d = res[i]->GetDesc();
+        UINT rows = 0; UINT64 rowBytes = 0, total = 0;
+        g_dev12->GetCopyableFootprints(&d, 0, 1, 0, &fp[i], &rows, &rowBytes, &total);
+        D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total;
+        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, IID_PPV_ARGS(&up[i])))) {
+            printf("UploadDarkRamp12: upload buf %d failed\n", i); g_failed = 1; break;
+        }
+        unsigned char* dst = NULL; D3D12_RANGE nr = { 0, 0 };
+        up[i]->Map(0, &nr, (void**)&dst);
+        for (unsigned y = 0; y < h; ++y) {
+            unsigned char* row = dst + (size_t)y * fp[i].Footprint.RowPitch;
+            if (i == 0) {
+                unsigned short* p = (unsigned short*)row;
+                for (unsigned x = 0; x < w; ++x) {
+                    // Linear 0.0002..0.0040: in 8-bit LDR this quantizes to <=2 steps (0 or 1/255); FP16 HDR keeps smooth steps.
+                    unsigned short hv = FloatToHalf(0.0002f + 0.0038f * (float)x / (float)(w - 1));
+                    p[x * 4 + 0] = hv; p[x * 4 + 1] = hv; p[x * 4 + 2] = hv; p[x * 4 + 3] = FloatToHalf(1.0f);
+                }
+            } else if (i == 1) {
+                float* p = (float*)row;
+                for (unsigned x = 0; x < w; ++x) p[x] = 0.5f;
+            } else {
+                memset(row, 0, (size_t)rowBytes);
+            }
+        }
+        up[i]->Unmap(0, NULL);
+        if (rest[i] != D3D12_RESOURCE_STATE_COPY_DEST) {
+            pre[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre[nb].Transition.pResource = res[i]; pre[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre[nb].Transition.StateBefore = rest[i]; pre[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            post[nb] = pre[nb]; post[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; post[nb].Transition.StateAfter = rest[i];
+            ++nb;
+        }
+    }
+    if (!g_failed) {
+        if (nb) cl->ResourceBarrier(nb, pre);
+        for (int i = 0; i < 3; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+            dl.pResource = res[i]; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            sl.pResource = up[i]; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; sl.PlacedFootprint = fp[i];
+            cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, NULL);
+        }
+        if (nb) cl->ResourceBarrier(nb, post);
+        cl->Close();
+        ID3D12CommandList* ls[1] = { cl };
+        g_queue->ExecuteCommandLists(1, ls);
+        ++g_fenceValue; g_queue->Signal(g_fence, g_fenceValue);
+        WaitGpu();
+    }
+    for (int i = 0; i < 3; ++i) if (up[i]) up[i]->Release();
+    cl->Release(); al->Release();
+}
+
+static void CheckDarkRampOut12(ID3D12Resource* out, unsigned w, unsigned h)
+{
+    D3D12_RESOURCE_DESC d = out->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; UINT rows = 0; UINT64 rowBytes = 0, total = 0;
+    g_dev12->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowBytes, &total);
+    D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total;
+    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* rb = NULL; ID3D12CommandAllocator* al = NULL; ID3D12GraphicsCommandList* cl = NULL;
+    if (FAILED(g_dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&rb))) ||
+        FAILED(g_dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al))) ||
+        FAILED(g_dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, NULL, IID_PPV_ARGS(&cl)))) {
+        printf("CheckDarkRampOut12: setup failed\n"); g_failed = 1;
+        if (cl) cl->Release(); if (al) al->Release(); if (rb) rb->Release(); return;
+    }
+    D3D12_RESOURCE_BARRIER b = {}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = out; b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = kOutRest; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cl->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+    dl.pResource = rb; dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dl.PlacedFootprint = fp;
+    sl.pResource = out; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, NULL);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; b.Transition.StateAfter = kOutRest;
+    cl->ResourceBarrier(1, &b);
+    cl->Close();
+    ID3D12CommandList* ls[1] = { cl };
+    g_queue->ExecuteCommandLists(1, ls);
+    ++g_fenceValue; g_queue->Signal(g_fence, g_fenceValue);
+    WaitGpu();
+
+    unsigned char* p = NULL;
+    if (SUCCEEDED(rb->Map(0, NULL, (void**)&p)) && p) {
+        const unsigned short* row = (const unsigned short*)(p + (size_t)(h / 2) * fp.Footprint.RowPitch);
+        std::vector<unsigned short> seen;
+        double leftSum = 0, rightSum = 0; unsigned q = w / 4;
+        bool badVal = false;
+        for (unsigned x = 0; x < w; ++x) {
+            unsigned short hv = row[x * 4];
+            float v = HalfToFloat(hv);
+            if (!isfinite(v) || v < -1e-4f) badVal = true;
+            if (x < q) leftSum += v;
+            else if (x >= w - q) rightSum += v;
+            bool found = false;
+            for (unsigned short s : seen) if (s == hv) { found = true; break; }
+            if (!found) seen.push_back(hv);
+        }
+        rb->Unmap(0, NULL);
+        double leftAvg = leftSum / q, rightAvg = rightSum / q;
+        printf("HDR dark ramp  left=%.6f right=%.6f distinctFP16=%zu (expect right>left, distinct>=10)\n",
+               leftAvg, rightAvg, seen.size());
+        if (badVal || !(rightAvg > leftAvg * 2.0) || seen.size() < 10) {
+            printf("  <-- FAIL: dark FP16 linear gradient quantized or invalid\n");
+            g_failed = 1;
+        }
+    } else { printf("CheckDarkRampOut12: Map failed\n"); g_failed = 1; }
+    cl->Release(); al->Release(); rb->Release();
+}
+
 static int RunD3D12(const wchar_t* dllDir, const wchar_t* cwd)
 {
     if (InitD3D12() != 0) return 1;
@@ -468,10 +629,12 @@ static int RunD3D12(const wchar_t* dllDir, const wchar_t* cwd)
     ID3D12Resource* mv    = MakeTex12(RW, RH, DXGI_FORMAT_R16G16_FLOAT, false, kMvRest);
     ID3D12Resource* out   = MakeTex12(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, kOutRest);
     if (g_failed) return 1;
+    UploadDarkRamp12(color, depth, mv, RW, RH);
 
     RenderEventFn ev = (RenderEventFn)Dlss_GetRenderEventFunc();
     RenderEventAndDataFn evd = (RenderEventAndDataFn)Dlss_GetRenderEventAndDataFunc();
-    Dlss_SetCreateParams(RW, RH, OW, OH, DLSS_Q_QUALITY, DLSS_F_HDR | DLSS_F_DEPTH_INVERTED | DLSS_F_MV_LOW_RES | DLSS_F_AUTO_EXPOSURE);
+    // DLSS_F_HDR alone must map to IsHDR | AutoExposure (without explicit DLSS_F_AUTO_EXPOSURE).
+    Dlss_SetCreateParams(RW, RH, OW, OH, DLSS_Q_QUALITY, DLSS_F_HDR | DLSS_F_DEPTH_INVERTED | DLSS_F_MV_LOW_RES);
     ev(DLSS_EV_CREATE);
     Dlss_Status(&c, &e, &alive);
     Report("Create", c);
@@ -504,6 +667,17 @@ static int RunD3D12(const wchar_t* dllDir, const wchar_t* cwd)
     printf("Sharpen        shader=%d (1=NIS 2=RCAS fallback, expect 1) lastError=%d (expect 0; %d = setup failed)\n",
            Dlss_Sharpener(), Dlss_LastError(), DLSS_ERR_SHARPEN);
     if (Dlss_LastError() != 0 || Dlss_Sharpener() != DLSS_SHARPEN_NIS) g_failed = 1;
+
+    // Verify HDR FP16 dark linear gradient survives NGX without 8-bit LDR quantization (sharpness=0, LUT=off).
+    for (int i = 0; i < 2; ++i) {
+        void* slot = Dlss_GetFrameSlot();
+        Dlss_SetFrame(slot, color, depth, mv, out, 0.0f, 0.0f, (float)RW, (float)RH, i == 0, 16.6f, RW, RH, 1.0f, 0.0f, DLSS_LUT_OFF, 0.0f);
+        evd(DLSS_EV_EVALUATE, slot);
+        Dlss_Status(&c, &e, &alive);
+        Report(i == 0 ? "Eval[HDR 0]" : "Eval[HDR 1]", e);
+    }
+    WaitGpu();
+    CheckDarkRampOut12(out, OW, OH);
 
     // Passthrough: same-size copy, no NGX. out2 = render-res copy target, at the output rest state like `out`.
     ID3D12Resource* out2 = MakeTex12(RW, RH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, kOutRest);

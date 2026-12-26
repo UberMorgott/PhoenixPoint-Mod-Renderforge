@@ -962,6 +962,7 @@ int FgHostInit(int provider, unsigned multiplier, const wchar_t* dllDir)
         ReleaseGpu(c);
         InterlockedExchange(&H.lastError, rc);
         H.reason = rc == FG_ERR_UNSUPPORTED_MULTIPLIER ? "multiplier above what this provider supports on this GPU"
+                 : rc == FG_ERR_CAPS_UNAVAILABLE ? "provider capabilities unavailable right now (retryable)"
                  : rc == FG_ERR_NO_PROVIDER ? "vendor DLLs missing from the mod folder"
                  : rc == FG_ERR_PROVIDER_FAILED ? "vendor SDK init failed - see renderforge_fg.log" : NULL;
         return rc;
@@ -1328,6 +1329,7 @@ void FgHostPrepare(const FgFrame* ev)
                     }
                 }
                 bool prepared = H.c.prov->Prepare(l, f);
+                if (H.c.prov->Dead()) InterlockedExchange(&H.lastError, FG_ERR_PROVIDER_FAILED);
                 if (prepared && g_testFailPrepare) { H.c.prov->DropPrepared(); prepared = false; }
                 H.sent = f; H.haveSent = 1;
                 bool submitted = H.c.prep.End(0);   // always End: an open list would wedge the ring's next Begin
@@ -1586,6 +1588,7 @@ int FgHostOnPresent(IDXGISwapChain* app, UINT syncInterval, UINT flags)
         FgLog("host: WATCHDOG shadow Present #%ld returned 0x%08X after %llu ms", (long)presentNo, (unsigned)hr, (unsigned long long)(GetTickCount64() - presentT0));
     InterlockedExchange(&H.lastPresentHr, (LONG)hr);
     c.prov->AfterPresent(hr);
+    if (c.prov->Dead()) InterlockedExchange(&H.lastError, FG_ERR_PROVIDER_FAILED);
     if (c.logged == 1) {
         c.logged = 2;
         FgLog("host: first shadow Present(%u, 0x%X) -> 0x%08X removed=0x%08X", syncInterval, pf, (unsigned)hr, (unsigned)H.device->GetDeviceRemovedReason());

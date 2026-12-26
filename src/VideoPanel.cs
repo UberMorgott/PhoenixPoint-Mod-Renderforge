@@ -94,6 +94,7 @@ namespace Renderforge
                 fps.SetValueWithoutNotify(pendingFps);
                 SetSliderEnabled(pendingLimit);
                 limit.SetIsOnWithoutNotify(pendingLimit);
+                if (pendingLimit && vsync.isOn) vsync.SetIsOnWithoutNotify(false);
                 ShowFps();
 
                 limit.onValueChanged.RemoveAllListeners();
@@ -168,8 +169,14 @@ namespace Renderforge
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg == null || limit == null) return;
-            if (pendingLimit == cfg.LimitFrameRate && pendingFps == Mathf.Clamp(cfg.FrameRateLimit, 30, 300)
-                && (pixel == null || pendingPixel == cfg.PixelPerfectUi)) return;
+            bool changed = pendingLimit != cfg.LimitFrameRate || pendingFps != Mathf.Clamp(cfg.FrameRateLimit, 30, 300)
+                || (pixel != null && pendingPixel != cfg.PixelPerfectUi);
+            if (!changed)
+            {
+                // Applying unrelated video options (e.g. resolution) must not leave VSync silently overriding our limiter.
+                if (cfg.LimitFrameRate && QualitySettings.vSyncCount != 0) RenderforgeMod.ApplyFrameRate();
+                return;
+            }
             cfg.LimitFrameRate = pendingLimit;
             cfg.FrameRateLimit = pendingFps;
             if (pixel != null) cfg.PixelPerfectUi = pendingPixel;

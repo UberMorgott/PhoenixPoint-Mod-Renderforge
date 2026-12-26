@@ -59,7 +59,7 @@ namespace Renderforge
         private bool aaSaved;
         private PostProcessLayer.Antialiasing savedAA;
 
-        private float mipReapplyAt;         // MipBias sweep 0.5 s after a resolution change
+        private float mipReapplyAt;         // second MipBias sweep 2 s after Live (streaming textures); also 0.5 s after a resolution change
         private bool levelSweepPending;     // OnLevelStart deferred MipBias sweep into the Creating -> Live sweep
         private int lastScreenW = Screen.width, lastScreenH = Screen.height;
         private long frames, resets;
@@ -179,7 +179,8 @@ namespace Renderforge
             wantMode = RenderforgeMod.PostOnly || Upscalers.Wanted == UpscalerKind.Off || Upscalers.Running == UpscalerKind.Off
                 ? RenderforgeMode.Off : mode;
             wantView = view;
-            if (gen == Gen.Live && liveMode == wantMode && liveView != wantView && SameSizeClass(liveView, wantView))
+            if (gen == Gen.Live && liveMode == wantMode && liveView != wantView && SameSizeClass(liveView, wantView)
+                && (!NeedsMvDepthFor(passthrough, wantView) || (depthRT != null && mvRT != null)))
             {
                 liveView = wantView;      // only the present source changes
                 BuildPresent();
@@ -242,7 +243,7 @@ namespace Renderforge
         private bool NeedsPipeline(DlssConfig cfg)
         {
             bool lutActive = cfg != null && cfg.Lut != LutPreset.Off && cfg.LutStrength > 0;
-            return wantMode != RenderforgeMode.Off || lutActive || SceneStylePanel.Active(cfg)
+            return wantMode != RenderforgeMode.Off || wantView == DebugView.Passthrough || lutActive || SceneStylePanel.Active(cfg)
                 || ColorVisionPanel.Active(cfg) || GradePanel.Active(cfg) || (cfg != null && cfg.Sharpness > 0);
         }
 
@@ -293,14 +294,18 @@ namespace Renderforge
                     gen = Gen.Live;
                     resetNext = true;
                     AttachCamera();
-                    bool swept = MipBias.ApplyAndCheck(passthrough ? 0f : Mathf.Log((float)renderW / outW, 2f));
+                    float bias = passthrough ? 0f : Mathf.Log((float)renderW / outW, 2f);
+                    bool swept = MipBias.ApplyAndCheck(bias);
                     if (levelSweepPending) { levelSweepPending = false; if (!swept) MipBias.Reapply(); }
+                    // Late-streamed level textures can load after Gen.Live: schedule one zero-GC resweep when MipBias is active.
+                    if ((MipBias.Enabled && bias != 0f) || MipBias.UiPin) mipReapplyAt = Time.unscaledTime + 2f;
                     break;
                 case Gen.Live:
                     if (cam == null) { Fail("scene camera destroyed while live"); break; }
                     // Bound camera deactivated (CameraManager swapped to another one): a present camera left on would
                     // blit a stale outRT over whatever renders now. Release; Idle re-creates on the rebound camera.
                     if (!cam.isActiveAndEnabled || !needsPipeline || wantMode != liveMode || !SameSizeClass(liveView, wantView)
+                        || (NeedsMvDepthFor(passthrough, wantView) && (depthRT == null || mvRT == null))
                         || Screen.width != outW || Screen.height != outH || liveMvJittered != WantMvJittered || liveSrgbViews != WantSrgbViews || liveColorDesc != WantColorDesc || liveHalfColor != WantHalfColor
                         || (wantsFeature && livePreset != WantPreset))   // NGX reads the preset only at creation: re-create
                     {
@@ -354,8 +359,7 @@ namespace Renderforge
                 if (r != Native.NGX_SUCCESS || rw == 0 || rh == 0) { Fail("GetOptimal failed 0x" + r.ToString("X")); return; }
                 renderW = (int)rw; renderH = (int)rh;
             }
-            float ratio = (float)outW / renderW;
-            phaseCount = Mathf.Max(8, Mathf.RoundToInt(8f * ratio * ratio));
+            phaseCount = JitterPhaseCount(outW, renderW, Upscalers.Running);
             jitterIndex = 0;
 
             // D3D12ColorDesc (diagnostic): on D3D12 the ARGB32/Default RTV is not *_UNORM_SRGB, so PPv2's final Uber blit
@@ -364,9 +368,8 @@ namespace Renderforge
             // D3D12HalfColor: measured 2026-09-03 that on D3D12 an 8-bit sRGB RT used as camera target is NOT sRGB-encoded
             // on write (DumpColorIn luma 6.14 vs 13.77 on D3D11; the explicit R8G8B8A8_SRGB descriptor changed nothing),
             // so linear values land in 8 bits and the darks crush. FP16 linear colour + FP16 linear out avoid 8-bit sRGB
-            // storage entirely; DLSS_F_HDR is passed as information only - every SDK stays LDR (NGX IsHDR=0, FSR without
-            // HIGH_DYNAMIC_RANGE, XeSS with LDR_INPUT_COLOR: values are display-referred 0..1, no exposure source for HDR mode)
-            // and the shim's NIS pass runs its linear variant on the FP16 out twin. Wins over ColorDesc/SrgbViews.
+            // storage entirely; DLSS gets DLSS_F_HDR | DLSS_F_AUTO_EXPOSURE (linear input requires IsHDR per DLSS guide §3.1.2,
+            // with PreExposure = 1.0f), while FSR/XeSS accept linear FP16 in LDR mode and the post pass runs its linear variant.
             liveHalfColor = WantHalfColor;
             liveColorDesc = WantColorDesc && !liveHalfColor;
             if (liveHalfColor) colorRT = Make("DLSS color", renderW, renderH, RenderTextureFormat.ARGBHalf, false, RenderTextureReadWrite.Linear);
@@ -386,8 +389,17 @@ namespace Renderforge
                 colorRT.Create();
             }
             else colorRT = Make("DLSS color", renderW, renderH, RenderTextureFormat.ARGB32, false);
-            depthRT = Make("DLSS depth", renderW, renderH, RenderTextureFormat.RFloat, false);
-            mvRT = Make("DLSS mv", renderW, renderH, RenderTextureFormat.RGHalf, false);
+            bool needMvDepth = NeedsMvDepth;
+            if (needMvDepth)
+            {
+                depthRT = Make("DLSS depth", renderW, renderH, RenderTextureFormat.RFloat, false);
+                mvRT = Make("DLSS mv", renderW, renderH, RenderTextureFormat.RGHalf, false);
+            }
+            else
+            {
+                depthRT = null;
+                mvRT = null;
+            }
             // D3D12: Unity's present Blit(outRT -> CameraTarget) decodes the sRGB SRV read but does NOT sRGB-encode the
             // backbuffer write the way its D3D11 backend does - one net decode, the frame came out ~2x darker (measured
             // 2026-09-03: menu luma 28 vs 56; Passthrough was dark too, so the shim's bit-exact copies/twins were never
@@ -401,11 +413,17 @@ namespace Renderforge
             // HalfColor: the present Blit reads linear FP16; whether Unity's D3D12 backbuffer write encodes it is for the
             // in-game check (if the frame comes out dark, a LinearToSRGB blit belongs here - not added blind).
             outRT = Make("DLSS out", outW, outH, liveHalfColor ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.ARGB32, true, outRW);
-            colorPtr = colorRT.GetNativeTexturePtr(); depthPtr = depthRT.GetNativeTexturePtr();
-            mvPtr = mvRT.GetNativeTexturePtr(); outPtr = outRT.GetNativeTexturePtr();
+            colorPtr = colorRT.GetNativeTexturePtr();
+            depthPtr = depthRT != null ? depthRT.GetNativeTexturePtr() : IntPtr.Zero;
+            mvPtr = mvRT != null ? mvRT.GetNativeTexturePtr() : IntPtr.Zero;
+            outPtr = outRT.GetNativeTexturePtr();
 
-            cbCopy = new CommandBuffer { name = "DLSS copy depth+mv" };
-            BuildCopy();
+            if (needMvDepth)
+            {
+                cbCopy = new CommandBuffer { name = "DLSS copy depth+mv" };
+                BuildCopy();
+            }
+            else cbCopy = null;
             cbEval = new CommandBuffer { name = "DLSS evaluate" };
 
             var go = new GameObject("DlssPresent") { hideFlags = HideFlags.HideAndDontSave };
@@ -428,7 +446,7 @@ namespace Renderforge
                 int flags = Native.DLSS_F_MV_LOW_RES | (SystemInfo.usesReversedZBuffer ? Native.DLSS_F_DEPTH_INVERTED : 0)
                           | (liveMvJittered ? Native.DLSS_F_MV_JITTERED : 0)
                           | (liveSrgbViews ? Native.DLSS_F_SRGB_VIEWS : 0)
-                          | (liveHalfColor ? Native.DLSS_F_HDR : 0);
+                          | (liveHalfColor ? (Native.DLSS_F_HDR | Native.DLSS_F_AUTO_EXPOSURE) : 0);
                 livePreset = WantPreset;
                 Native.SetDlssPreset(livePreset);   // latched by the SetCreateParams below
                 Native.Dlss_SetCreateParams((uint)renderW, (uint)renderH, (uint)outW, (uint)outH, quality, flags);
@@ -457,7 +475,7 @@ namespace Renderforge
         /// colorRT / mvRT) holds raw device depth: reversed-Z on D3D, which is what DLSS_F_DEPTH_INVERTED declares.</summary>
         private void BuildCopy()
         {
-            if (cbCopy == null) return;
+            if (cbCopy == null || depthRT == null || mvRT == null) return;
             copyDeferred = cam != null && IsDeferred(cam);
             bool resolved = Diagnostics.DepthSource == 0 ? copyDeferred : Diagnostics.DepthSource == 2;
             cbCopy.Clear();
@@ -472,7 +490,8 @@ namespace Renderforge
         {
             if (cbPresent == null) return;
             cbPresent.Clear();
-            RenderTexture src = liveView == DebugView.Depth ? depthRT : liveView == DebugView.MotionVectors ? mvRT : outRT;
+            RenderTexture src = liveView == DebugView.Depth && depthRT != null ? depthRT
+                              : liveView == DebugView.MotionVectors && mvRT != null ? mvRT : outRT;
             cbPresent.Blit(src, BuiltinRenderTextureType.CameraTarget);
         }
 
@@ -493,14 +512,15 @@ namespace Renderforge
         /// shim's owned twins, and the passthrough Evaluate never copies depth/MV into them (Device12.cpp Declare/RunPassthrough),
         /// so forcing the pass fed FG unwritten twins. Without cbCopy the FG_PREPARE gate (copyAttached) skips the frame
         /// and the FG host idles (Unity presents its own frames) until a real upscaler generation feeds it.</summary>
-        private bool NeedsMvDepth => !passthrough || liveView == DebugView.Depth || liveView == DebugView.MotionVectors;
+        private bool NeedsMvDepth => NeedsMvDepthFor(passthrough, liveView);
+        private static bool NeedsMvDepthFor(bool isPassthrough, DebugView view) => !isPassthrough || view == DebugView.Depth || view == DebugView.MotionVectors;
 
         /// <summary>Re-asserted every live frame: PPv2 or the game may touch these between frames.</summary>
         private void KeepCameraState()
         {
             cam.targetTexture = colorRT;
             // Follows NeedsMvDepth live: a Depth / MotionVectors debug view can be switched in on a live generation.
-            if (NeedsMvDepth)
+            if (NeedsMvDepth && cbCopy != null)
             {
                 // The depth source depends on the rendering path; a path switch mid-generation would feed colour as depth.
                 if (IsDeferred(cam) != copyDeferred) { BuildCopy(); resetNext = true; }
@@ -510,7 +530,8 @@ namespace Renderforge
             }
             else if (copyAttached)
             {
-                cam.RemoveCommandBuffer(CameraEvent.BeforeImageEffects, cbCopy); copyAttached = false;
+                if (cbCopy != null) cam.RemoveCommandBuffer(CameraEvent.BeforeImageEffects, cbCopy);
+                copyAttached = false;
                 if (depthModeSaved) cam.depthTextureMode = savedDepthMode;
             }
             MotionVectorFilter.Set(copyAttached);   // spun props + decal volumes write no object motion while the pass is consumed
@@ -621,11 +642,12 @@ namespace Renderforge
                 // MV: Unity's texture is (current - previous) in UV space (PPv2 TAA fetches history at uv - mv); DLSS wants
                 // current -> previous in pixels, hence InMVScale = (-renderW, -renderH).
                 // Sharpness = our RCAS pass in the shim (NGX InSharpness is deprecated in SDK 310), read live: slider/100.
-                // Zero only for the debug Passthrough VIEW (an untouched reference frame). An Off-mode generation
-                // is a passthrough too, and there the NIS pass is exactly what the player asked for.
-                float sharp = liveView == DebugView.Passthrough ? 0f : Mathf.Clamp01((RenderforgeMod.Instance?.Cfg?.Sharpness ?? 0) / 100f);
+                // Diagnostic Passthrough bypasses ALL post effects (sharpness, LUT, style, colour vision, grade) for a pure
+                // native reference baseline; normal Mode == Off keeps the player's post effects running.
+                bool diagPassthrough = liveView == DebugView.Passthrough;
                 var cfg = RenderforgeMod.Instance?.Cfg;
-                int lutPreset = cfg != null ? Mathf.Clamp((int)cfg.Lut, 0, (int)LutPreset.VintageSepia) : 0;
+                float sharp = diagPassthrough ? 0f : Mathf.Clamp01((cfg?.Sharpness ?? 0) / 100f);
+                int lutPreset = diagPassthrough || cfg == null ? 0 : Mathf.Clamp((int)cfg.Lut, 0, (int)LutPreset.VintageSepia);
                 float lutStrength = lutPreset == 0 ? 0f : Mathf.Clamp01((cfg?.LutStrength ?? 0) / 100f);
                 // FSR needs the camera frustum (cameraNear/Far/FovAngleVertical); NGX ignores it. Cached in the
                 // shim and copied into the frame slot, so the ABI of Dlss_SetFrame stays untouched.
@@ -641,16 +663,19 @@ namespace Renderforge
                 IntPtr slot = Native.Dlss_GetFrameSlot();
                 Native.Dlss_SetFrame(slot, colorPtr, depthPtr, mvPtr, outPtr, rjx, rjy, -renderW, -renderH,
                     reset, Time.unscaledDeltaTime * 1000f, (uint)renderW, (uint)renderH, 1f, sharp, lutPreset, lutStrength);
-                if (SceneStylePanel.Active(cfg))
-                    Native.Dlss_SetSceneStyle(slot, (int)cfg.SceneStyle,
-                        Mathf.Clamp01(cfg.SceneStyleStrength / 100f), Mathf.Clamp(cfg.PixelSize, 2, 16));
-                if (ColorVisionPanel.Active(cfg))
-                    Native.Dlss_SetColorVision(slot, (int)cfg.ColorVision);
-                if (GradePanel.Active(cfg))
-                    Native.Dlss_SetGrade(slot, Mathf.Clamp(cfg.LevelsBlack, 0, 40) / 255f, Mathf.Clamp(cfg.LevelsWhite, 215, 255) / 255f,
-                        Mathf.Clamp(cfg.Contrast, 50, 150) / 100f, Mathf.Clamp(cfg.Clarity, 0, 100) / 100f,
-                        Mathf.Clamp(cfg.Exposure, -40, 40) / 10f, Mathf.Clamp(cfg.Brightness, -100, 100) / 100f,
-                        Mathf.Clamp(cfg.Saturation, 0, 200) / 100f, Mathf.Clamp(cfg.Vibrance, -100, 100) / 100f);
+                if (!diagPassthrough)
+                {
+                    if (SceneStylePanel.Active(cfg))
+                        Native.Dlss_SetSceneStyle(slot, (int)cfg.SceneStyle,
+                            Mathf.Clamp01(cfg.SceneStyleStrength / 100f), Mathf.Clamp(cfg.PixelSize, 2, 16));
+                    if (ColorVisionPanel.Active(cfg))
+                        Native.Dlss_SetColorVision(slot, (int)cfg.ColorVision);
+                    if (GradePanel.Active(cfg))
+                        Native.Dlss_SetGrade(slot, Mathf.Clamp(cfg.LevelsBlack, 0, 40) / 255f, Mathf.Clamp(cfg.LevelsWhite, 215, 255) / 255f,
+                            Mathf.Clamp(cfg.Contrast, 50, 150) / 100f, Mathf.Clamp(cfg.Clarity, 0, 100) / 100f,
+                            Mathf.Clamp(cfg.Exposure, -40, 40) / 10f, Mathf.Clamp(cfg.Brightness, -100, 100) / 100f,
+                            Mathf.Clamp(cfg.Saturation, 0, 200) / 100f, Mathf.Clamp(cfg.Vibrance, -100, 100) / 100f);
+                }
                 cbEval.Clear();
                 cbEval.IssuePluginEventAndData(evDataFn, Native.DLSS_EV_EVALUATE, slot);
                 // One frame is fed ONCE: a second prepare event inside a frame cannot be presented (one Present per frame)
@@ -939,6 +964,15 @@ namespace Renderforge
             d[4] = m.m01; d[5] = m.m11; d[6] = m.m21; d[7] = m.m31;
             d[8] = m.m02; d[9] = m.m12; d[10] = m.m22; d[11] = m.m32;
             d[12] = m.m03; d[13] = m.m13; d[14] = m.m23; d[15] = m.m33;
+        }
+
+        internal static int JitterPhaseCount(int outWidth, int renderWidth, UpscalerKind provider)
+        {
+            if (renderWidth <= 0 || outWidth <= 0) return 8;
+            float ratio = (float)outWidth / renderWidth;
+            float phases = 8f * ratio * ratio;
+            // XeSS requires at least ceil(8 * (outW / renderW)^2) jitter phases (e.g. 1920 -> 1130 = 23.096 -> 24).
+            return Mathf.Max(8, provider == UpscalerKind.XeSS ? Mathf.CeilToInt(phases) : Mathf.RoundToInt(phases));
         }
 
         private static void Halton(int index, out float x, out float y)

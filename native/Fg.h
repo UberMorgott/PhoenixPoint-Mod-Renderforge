@@ -9,6 +9,10 @@
 #include <dxgi1_6.h>
 #include <stdint.h>
 
+// Transient capability query failure (e.g. 3x/4x requested before caps could be measured): retryable, must not
+// permanently block the provider for the session (matches src/Native.cs FG_ERR_CAPS_UNAVAILABLE).
+enum { FG_ERR_CAPS_UNAVAILABLE = 7 };
+
 // One line into <modDir>\renderforge_fg.log. Never throws, never allocates after the first call.
 void FgLog(const char* fmt, ...);
 void FgLogInit(const wchar_t* logDir);
@@ -183,6 +187,8 @@ struct IFgProvider
     virtual bool     Quiescent() { return true; }
     // Main thread. Latency SDK statistics, one line ("" = none).
     virtual void     Stats(char* buf, int cap) { if (cap > 0) buf[0] = 0; }
+    // True once the provider tripped its consecutive-failure limit and stopped preparing frames for this chain.
+    virtual bool     Dead() { return false; }
     // Main thread.
     virtual void     SetEnabled(bool on) = 0;
     // Teardown order of the host's proxy reference (FgHost.cpp DestroyChain): false = released BEFORE Destroy, true =

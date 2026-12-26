@@ -3,6 +3,7 @@ using Base.Cameras;
 using Base.Core;
 using Base.Levels;
 using HarmonyLib;
+using PhoenixPoint.Common.Core;
 using PhoenixPoint.Modding;
 using PhoenixPoint.Tactical.Levels;
 using UnityEngine;
@@ -390,9 +391,28 @@ namespace Renderforge
             FrameGen.NotePacer(pacer);
             bool providerPaces = flowing && (pacer & Native.FG_PACER_HELD) != 0;
             bool generating = flowing && (pacer & Native.FG_PACER_GENERATING) != 0;
+            if (cfg.LimitFrameRate) DisableVSync();
             Application.targetFrameRate = cfg.LimitFrameRate && !providerPaces
                 ? NativeFrameRateFor(presented, generating ? FrameGen.OutputMultiplier : 1)
                 : -1;
+        }
+
+        /// <summary>Unity ignores Application.targetFrameRate whenever QualitySettings.vSyncCount != 0: enforce mutual
+        /// exclusivity here (startup, InitVideoOptions, OnConfigChanged, SetFrameLimit, VideoPanel.Apply) as well as UI.</summary>
+        private static void DisableVSync()
+        {
+            if (QualitySettings.vSyncCount != 0) QualitySettings.vSyncCount = 0;
+            try
+            {
+                var opts = GameUtl.GameComponent<OptionsManager>();
+                if (opts != null && opts.CurrentVideoOptions.VSync && opts.CurrentVideoOptions.ScreenWidth > 0)
+                {
+                    var v = opts.CurrentVideoOptions;
+                    v.VSync = false;
+                    opts.CurrentVideoOptions = v;
+                }
+            }
+            catch (Exception) { }
         }
 
         internal static int NativeFrameRateFor(int presentedLimit, int multiplier)

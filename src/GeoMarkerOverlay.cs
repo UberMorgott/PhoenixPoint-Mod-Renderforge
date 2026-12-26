@@ -562,7 +562,7 @@ namespace Renderforge
             if (cursor >= n) cursor = 0;
             Vector3 c = geo.transform.position, g = GlobeUnits.GlobeCenter;
             float r = GlobeUnits.GlobeRadius, r2 = r * r;
-            for (int k = Mathf.Max(1, n / 4); k > 0; k--)
+            for (int k = (n + 3) / 4; k > 0; k--)
             {
                 var v = active[cursor];
                 cursor = (cursor + 1) % n;

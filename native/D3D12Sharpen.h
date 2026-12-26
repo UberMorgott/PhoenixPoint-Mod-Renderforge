@@ -269,12 +269,12 @@ struct SharpenPass12
     // Full-resolution passthrough with a post effect: copy Unity color into our target, run the same post shader
     // into owned.out, then copy to Unity output. Unity resources are restored to their declared states.
     bool RunPassthrough(ID3D12GraphicsCommandList* cl, ID3D12Resource* color, ID3D12Resource* output,
-                        OwnedSet12& owned, D3D12Ring& ring, bool srgbViews,
+                        OwnedSet12& owned, D3D12Ring& ring, bool /*srgbViews*/,
                         float sharpness, int lutPreset, float lutStrength, int slot,
                         const SceneStyleParams& style, int colorVision, const GradeParams& adjust)
     {
         bool grade = PostShaderEnabled(lutPreset, lutStrength, style, colorVision, adjust);
-        if (!owned.Ensure(device, ring, color, output, srgbViews)
+        if (!owned.EnsureOut(device, ring, output)
             || !TargetEnsure(owned.out, ring, grade, owned.serial)) return false;
 
         D3D12_RESOURCE_BARRIER b1[2] = {
@@ -292,7 +292,9 @@ struct SharpenPass12
         };
         cl->ResourceBarrier(3, b2);
 
+        ring.Stamp(1);
         Run(cl, owned.out, sharpness, lutPreset, lutStrength, slot, style, colorVision, adjust, owned.serial, true, false);
+        ring.Stamp(2);
 
         D3D12_RESOURCE_BARRIER b3[3] = {
             OwnedSet12::Transition(target,    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),

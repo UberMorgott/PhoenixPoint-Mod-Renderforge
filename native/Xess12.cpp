@@ -387,8 +387,9 @@ struct Xess12 : IDevice
             // turns it into "current -> previous in pixels", which is exactly XeSS's convention (guide "Motion
             // Vectors"). Pass the scale straight through; XeSS keeps it per context, so push only on change.
             if (fp.mvScaleX != velScaleX || fp.mvScaleY != velScaleY) {
-                xessSetVelocityScale(ctx, fp.mvScaleX, fp.mvScaleY);
-                velScaleX = fp.mvScaleX; velScaleY = fp.mvScaleY;
+                xess_result_t vr = xessSetVelocityScale(ctx, fp.mvScaleX, fp.mvScaleY);
+                if (vr == XESS_RESULT_SUCCESS) { velScaleX = fp.mvScaleX; velScaleY = fp.mvScaleY; }
+                else RfDbg::Log("XeSS SetVelocityScale failed %d", (int)vr);
             }
 
             xess_d3d12_execute_params_t ep = {};

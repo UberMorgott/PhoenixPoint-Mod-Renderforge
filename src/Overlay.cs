@@ -194,7 +194,7 @@ namespace Renderforge
             sb.Append("\nMode: ");
             if (live)
             {
-                sb.Append(ModeName(d.LiveMode));
+                sb.Append(EffectiveModeName(d.LiveMode, Upscalers.Running));
                 if (d.LiveMode == RenderforgeMode.Auto) sb.Append('/').Append(QualityName(d.Quality));
                 sb.Append(" (");
                 if (d.RenderW != d.OutW || d.RenderH != d.OutH) sb.Append(d.RenderW).Append('x').Append(d.RenderH).Append(" -> ");
@@ -208,8 +208,9 @@ namespace Renderforge
             if (FrameGen.Live)
             {
                 sb.Append(FrameGen.ProviderName(FrameGen.Provider)).Append(' ');
-                var cfg = RenderforgeMod.Instance != null ? RenderforgeMod.Instance.Cfg : null;
-                sb.Append(Native.Fg_Caps() != 0 && cfg != null ? FgMultName(cfg.FrameGen) : "?");
+                bool providerGenerating = (Native.Fg_PacerState() & Native.FG_PACER_GENERATING) != 0;
+                int mult = Native.Fg_Caps() != 0 ? FrameGen.OutputMultiplier : 0;
+                sb.Append(FgStateLabel(FrameGen.Flowing, providerGenerating, mult, baseFps, FgFps));
             }
             else
             {
@@ -253,32 +254,29 @@ namespace Renderforge
             dst.Append(frac);
         }
 
-        private static string ModeName(RenderforgeMode m)
+        internal static string EffectiveModeName(RenderforgeMode m, UpscalerKind running)
         {
             switch (m)
             {
                 case RenderforgeMode.Off: return "Off";
                 case RenderforgeMode.Auto: return "Auto";
-                case RenderforgeMode.DLAA: return "DLAA";
+                case RenderforgeMode.DLAA: return running == UpscalerKind.DLSS ? "DLAA" : "NativeAA";
                 case RenderforgeMode.Quality: return "Quality";
                 case RenderforgeMode.Balanced: return "Balanced";
                 case RenderforgeMode.Performance: return "Performance";
                 case RenderforgeMode.UltraPerformance: return "UltraPerformance";
-                case RenderforgeMode.UltraQuality: return "UltraQuality";
-                case RenderforgeMode.UltraQualityPlus: return "UltraQualityPlus";
+                case RenderforgeMode.UltraQuality: return running == UpscalerKind.XeSS ? "UltraQuality" : "Quality";
+                case RenderforgeMode.UltraQualityPlus: return running == UpscalerKind.XeSS ? "UltraQualityPlus" : "Quality";
                 default: return "Off";
             }
         }
 
-        private static string FgMultName(FrameGenMode m)
+        internal static string FgStateLabel(bool flowing, bool providerGenerating, int builtMultiplier, int baseFps, int presentedFps)
         {
-            switch (m)
-            {
-                case FrameGenMode.X2: return "2x";
-                case FrameGenMode.X3: return "3x";
-                case FrameGenMode.X4: return "4x";
-                default: return "off";
-            }
+            if (!flowing || !providerGenerating) return "paused";
+            if (baseFps > 0 && presentedFps >= Mathf.RoundToInt(baseFps * 1.25f) && presentedFps > baseFps + 2)
+                return builtMultiplier == 2 ? "2x" : builtMultiplier == 3 ? "3x" : builtMultiplier == 4 ? "4x" : "?";
+            return "armed";
         }
 
         private static string AaName(PostProcessLayer l)
@@ -302,8 +300,8 @@ namespace Renderforge
                 case Native.DLSS_Q_BALANCED: return "Balanced";
                 case Native.DLSS_Q_PERFORMANCE: return "Performance";
                 case Native.DLSS_Q_ULTRA_PERFORMANCE: return "UltraPerformance";
-                case Native.DLSS_Q_ULTRA_QUALITY: return "UltraQuality";
-                case Native.DLSS_Q_ULTRA_QUALITY_PLUS: return "UltraQualityPlus";
+                case Native.DLSS_Q_ULTRA_QUALITY: return Upscalers.Running == UpscalerKind.XeSS ? "UltraQuality" : "Quality";
+                case Native.DLSS_Q_ULTRA_QUALITY_PLUS: return Upscalers.Running == UpscalerKind.XeSS ? "UltraQualityPlus" : "Quality";
                 default: return Upscalers.Running == UpscalerKind.DLSS ? "DLAA" : "NativeAA";
             }
         }

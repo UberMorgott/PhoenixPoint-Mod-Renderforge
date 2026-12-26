@@ -124,6 +124,12 @@ struct OwnedSet12
         return r;
     }
 
+    static UINT64 NextSerial()
+    {
+        static volatile LONG64 s_nextSerial = 0;
+        return (UINT64)InterlockedIncrement64(&s_nextSerial);
+    }
+
     // Sized/formatted after the Unity RTs of this frame; idempotent while they do not change. A change waits for
     // every list still referencing the old set before it is released (render thread). A flipped srgbIn changes cf,
     // so the twins are re-created through the same path.
@@ -138,7 +144,7 @@ struct OwnedSet12
             lastUnityColor = unityColor; lastUnityOut = unityOut; lastSrgbIn = srgbIn;
             return true;
         }
-        if (color && !ring.WaitIdle()) return false;
+        if ((color || out) && !ring.WaitIdle()) return false;
         Release();
         fmt = cf; outFmt = of; w = cw; h = ch; outW = ow; outH = oh;
         color = Make(dev, cw, ch, cf, false, L"Renderforge colorIn");
@@ -146,9 +152,26 @@ struct OwnedSet12
         mv    = Make(dev, cw, ch, DXGI_FORMAT_R16G16_FLOAT, false, L"Renderforge mvIn");
         out   = Make(dev, ow, oh, of, true, L"Renderforge out");
         if (!color || !depth || !mv || !out) { Release(); return false; }
-        static volatile LONG64 s_nextSerial = 0;
-        serial = (UINT64)InterlockedIncrement64(&s_nextSerial);
+        serial = NextSerial();
         lastUnityColor = unityColor; lastUnityOut = unityOut; lastSrgbIn = srgbIn;
+        return true;
+    }
+
+    // Output-only twin for pure passthrough post-processing: skips allocating unused color/depth/mv twins.
+    bool EnsureOut(ID3D12Device* dev, D3D12Ring& ring, ID3D12Resource* unityOut)
+    {
+        if (out && lastUnityOut == unityOut) return true;
+        D3D12_RESOURCE_DESC od = unityOut->GetDesc();
+        DXGI_FORMAT of = Typed(od.Format);
+        unsigned ow = (unsigned)od.Width, oh = od.Height;
+        if (out && outFmt == of && outW == ow && outH == oh) { lastUnityOut = unityOut; return true; }
+        if ((color || out) && !ring.WaitIdle()) return false;
+        Release();
+        outFmt = of; outW = ow; outH = oh;
+        out = Make(dev, ow, oh, of, true, L"Renderforge out");
+        if (!out) { Release(); return false; }
+        serial = NextSerial();
+        lastUnityOut = unityOut;
         return true;
     }
 

@@ -17,7 +17,7 @@ namespace UnityEngine {
 }
 namespace UnityEngine.LowLevel {
  public struct PlayerLoopSystem { public Type type; public PlayerLoopSystem[] subSystemList; public UpdateFunction updateDelegate; public delegate void UpdateFunction(); }
- public static class PlayerLoop { static PlayerLoopSystem cur=new PlayerLoopSystem{subSystemList=new[]{new PlayerLoopSystem{type=typeof(UnityEngine.PlayerLoop.Initialization)},new PlayerLoopSystem{type=typeof(UnityEngine.PlayerLoop.PreLateUpdate)}}}; public static PlayerLoopSystem GetCurrentPlayerLoop()=>cur; public static void SetPlayerLoop(PlayerLoopSystem l){cur=l;} }
+ public static class PlayerLoop { public static bool ThrowOnSet; static PlayerLoopSystem cur=new PlayerLoopSystem{subSystemList=new[]{new PlayerLoopSystem{type=typeof(UnityEngine.PlayerLoop.Initialization)},new PlayerLoopSystem{type=typeof(UnityEngine.PlayerLoop.PreLateUpdate)}}}; public static PlayerLoopSystem GetCurrentPlayerLoop()=>cur; public static void SetPlayerLoop(PlayerLoopSystem l){ if(ThrowOnSet) throw new InvalidOperationException("mock PlayerLoop failure"); cur=l; } }
 }
 namespace UnityEngine.PlayerLoop { public struct Initialization {} public struct PreLateUpdate {} }
 namespace UnityEngine.Rendering { public class CommandBuffer { public int Releases; public void Release() {Releases++;} } }
@@ -33,19 +33,19 @@ namespace Renderforge {
  class RenderforgeMod { public static RenderforgeMod Instance=new RenderforgeMod(); public Log Logger=new Log(); public DlssConfig Cfg=new DlssConfig(); public static string ModDir=""; public static void ApplyFrameRate(){} public static void Toggle(){} public static void ToggleOverlay(){} }
  static class MipBias { public static void Reset(){} public static void Reapply(){} }
  static class Native {
- public const int FG_PROVIDER_NONE=0,FG_PROVIDER_DLSS=1,FG_PROVIDER_FSR=2,FG_PROVIDER_XESS=3,FG_ERR_NO_PROVIDER=4,FG_ERR_PROVIDER_FAILED=5,FG_ERR_UNSUPPORTED_MULTIPLIER=6,FG_OK=0,DLSS_EV_RELEASE=3;
- public static IntPtr Handle=(IntPtr)1; public static int ShutdownReady=1,Alive=0,InitCalls,Result=1;
+ public const int FG_PROVIDER_NONE=0,FG_PROVIDER_DLSS=1,FG_PROVIDER_FSR=2,FG_PROVIDER_XESS=3,FG_ERR_NO_PROVIDER=4,FG_ERR_PROVIDER_FAILED=5,FG_ERR_UNSUPPORTED_MULTIPLIER=6,FG_ERR_CAPS_UNAVAILABLE=7,FG_OK=0,DLSS_EV_RELEASE=3,FG_PACER_HELD=1,FG_PACER_GENERATING=2;
+ public static IntPtr Handle=(IntPtr)1; public static int ShutdownReady=1,Alive=0,InitCalls,Result=1,InitRc=0,PacerState=FG_PACER_GENERATING;
  public static int Fg_Pump()=>ShutdownReady; public static int Fg_Shutdown(){if(ShutdownReady==1)Alive=0; return ShutdownReady;}
  public static int Fg_Alive()=>Alive; public static int Fg_Provider()=>FG_PROVIDER_DLSS; public static uint Fg_Caps()=>1;
- public static int Fg_Init(int p,uint m,string dir){InitCalls++;Alive=1;return 0;} public static void Fg_SetEnabled(int on){}
- public static string Fg_Status()=>"mock"; public static int Fg_PacerState()=>0; public static string Fg_Reason()=>"mock";
+ public static int Fg_Init(int p,uint m,string dir){InitCalls++; if(InitRc!=0) return InitRc; Alive=1;return 0;} public static void Fg_SetEnabled(int on){}
+ public static string Fg_Status()=>"mock"; public static int Fg_PacerState()=>PacerState; public static string Fg_Reason()=>"mock";
  public static int Dlss_Passthrough(int i)=>0; public static uint Fg_FrameBegin(int pace)=>1; public static void Fg_SimEnd(){} public static uint Fg_PreparedCount()=>prepared++; static uint prepared; public static void Fg_SetMainPacing(int on){} public static void Dlss_BeginRelease(){Result=0;} public static int Dlss_ReleaseStatus()=>Result;
  }
  partial class DlssDriver : MonoBehaviour {
  public static DlssDriver Instance {get;private set;}
  private enum Gen { Idle,Creating,Live,Releasing }
  internal bool Retiring => gen == Gen.Releasing;
- private Gen gen; private bool shutdownRequested,releaseQueued,broken,destroyed,switchPending; private static bool quitting; private static DlssDriver orphan;
+ private Gen gen; private bool shutdownRequested,releaseQueued,broken,destroyed,switchPending,levelSweepPending; private static bool quitting; private static DlssDriver orphan;
  private RenderforgeMode wantMode; private UpscalerKind switchTo; private int genFrames;
  private RenderTexture colorRT,depthRT,mvRT,outRT; private CommandBuffer cbCopy,cbEval,cbPresent; private Camera present;
  private IntPtr colorPtr,depthPtr,mvPtr,outPtr,evFn; private int lastScreenW,lastScreenH; private float mipReapplyAt;
@@ -71,6 +71,25 @@ namespace Renderforge {
  var orphanRt=d.colorRT; Instance.Update(); Check(orphanRt.Releases==0 && ReferenceEquals(orphan,d),"successor retains pending orphan");
  Native.ShutdownReady=1; Instance.Update(); Native.Result=1; Instance.Update();
  Check(orphan==null && orphanRt.Releases==1,"successor drains orphan once");
+ // Med #5: FG_ERR_CAPS_UNAVAILABLE is transient and does not poison failed/unsupportedByMult.
+ FrameGen.Reset(); Native.InitRc=Native.FG_ERR_CAPS_UNAVAILABLE; Time.unscaledTime+=1;
+ var cfg3=new DlssConfig{FrameGen=FrameGenMode.X3}; FrameGen.Apply(cfg3);
+ Check(!FrameGen.Live && !FrameGen.Exhausted,"FG_ERR_CAPS_UNAVAILABLE does not mark provider failed");
+ Native.InitRc=0; Time.unscaledTime+=1; FrameGen.Retry();
+ Check(FrameGen.Live && FrameGen.OutputMultiplier==3,"FG_ERR_CAPS_UNAVAILABLE retries cleanly");
+ // Med #10: PlayerLoop hook exception routes to PacingFailed and tears down instead of leaving chain stuck live.
+ FrameGen.Stop(); UnityEngine.LowLevel.PlayerLoop.ThrowOnSet=true; Time.unscaledTime+=1;
+ FrameGen.Apply(cfg);
+ Check(!FrameGen.Live && FrameGen.Exhausted,"PlayerLoop hook failure routes to PacingFailed");
+ UnityEngine.LowLevel.PlayerLoop.ThrowOnSet=false; FrameGen.Reset();
+ // Med #4: persistent !FG_PACER_GENERATING while Prepare still advances triggers Starved() teardown.
+ Time.unscaledTime+=1; FrameGen.Apply(cfg); Check(FrameGen.Live,"FG restarts after Reset");
+ var initSub=UnityEngine.LowLevel.PlayerLoop.GetCurrentPlayerLoop().subSystemList[0].subSystemList[0];
+ Native.PacerState=0;
+ for(int i=0;i<125;i++){ FrameGen.Fed(); Time.unscaledTime+=0.02f; Time.frameCount++; initSub.updateDelegate(); }
+ FrameGen.Pump();
+ Check(!FrameGen.Live,"persistent !generating triggers Starved teardown even when Prepare advances");
+ Native.PacerState=Native.FG_PACER_GENERATING; FrameGen.Reset();
  Console.WriteLine("managed retirement probe: PASS "+checks+" checks (source-linked FrameGen + verbatim driver retirement methods)");
  }
  private static int checks; private static void Check(bool v,string label){checks++;if(!v)throw new Exception(label);}

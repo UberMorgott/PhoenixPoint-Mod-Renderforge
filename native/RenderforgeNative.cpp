@@ -267,10 +267,10 @@ void __cdecl Dlss_SetCreateParams(unsigned w, unsigned h, unsigned outW, unsigne
     S.create.rawFlags = flags;
     S.create.preset = S.dlssPreset;
     int f = 0;
-    // DLSS_F_HDR deliberately NOT mapped to NVSDK_NGX_DLSS_Feature_Flags_IsHDR: the FP16 colour (D3D12HalfColor) holds
-    // linear LDR values - exactly what D3D11 feeds NGX via the hardware-decoded sRGB SRV with IsHDR=0 (proven stable).
-    // IsHDR=1 needs an exposure source (exposure texture / AutoExposure) we do not provide -> temporal instability.
-    // FSR (Fsr12.cpp) and XeSS (Xess12.cpp) ignore DLSS_F_HDR the same way (LDR flags, parity with IsHDR=0).
+    // DLSS Programming Guide §3.1.2 forbids linear input in LDR (NGX quantizes LDR to 8-bit). Map DLSS_F_HDR
+    // (linear FP16 D3D12HalfColor) to IsHDR | AutoExposure so NGX preserves full FP16 dynamic range with its
+    // own exposure estimation (pInExposureTexture = NULL, InPreExposure = 1.0f).
+    if (flags & DLSS_F_HDR)            f |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     if (flags & DLSS_F_DEPTH_INVERTED) f |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
     if (flags & DLSS_F_MV_LOW_RES)     f |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
     if (flags & DLSS_F_MV_JITTERED)    f |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;

@@ -15,6 +15,23 @@ static const char kColorGradeHlsl[] =
 "RWTexture2D<float4> dst : register(u0);\n"
 "cbuffer C : register(b0) { float sharpness; float strength; uint W; uint H; uint preset; float con; uint styleMode; uint pixelSize; float styleStrength; uint styleLinear; uint colorVision; float pad0; float4 cvRow0; float4 cvRow1; float4 cvRow2; float levelsBlack; float whiteDrop; float contrastDelta; float clarity; float exposure; float brightness; float saturationDelta; float vibrance; };\n"
 "float3 L(int2 p) { p=clamp(p,int2(0,0),int2(int(W)-1,int(H)-1)); return src.Load(int3(p,0)).rgb; }\n"
+// Exact piecewise IEC 61966-2-1 sRGB transfer (preserving >1.0 FP16 overbrights) so D3D11 and D3D12 FP16 match.
+"float3 SrgbEncode(float3 c) { c=max(c,0.0); return c<=0.0031308 ? c*12.92 : 1.055*pow(max(c,0.0031308),1.0/2.4)-0.055; }\n"
+"float3 SrgbDecode(float3 c) { c=max(c,0.0); return c<=0.04045 ? c/12.92 : pow((c+0.055)/1.055,2.4); }\n"
+"float3 StyleDisplay(float3 c) { return styleLinear!=0 ? SrgbEncode(c) : max(c,0.0); }\n"
+"float3 StyleLinear(float3 c) { return styleLinear!=0 ? SrgbDecode(c) : c; }\n"
+"float3 RcasDisp(int2 p) {\n"
+"  float3 e=StyleDisplay(L(p));\n"
+"  if(sharpness<=0.0) return e;\n"
+"  float3 b=StyleDisplay(L(p+int2(0,-1))),d=StyleDisplay(L(p+int2(-1,0))),f=StyleDisplay(L(p+int2(1,0))),h=StyleDisplay(L(p+int2(0,1)));\n"
+"  float bL=b.b*.5+(b.r*.5+b.g),dL=d.b*.5+(d.r*.5+d.g),eL=e.b*.5+(e.r*.5+e.g);\n"
+"  float fL=f.b*.5+(f.r*.5+f.g),hL=h.b*.5+(h.r*.5+h.g); float mx=max(max(max(bL,dL),max(eL,fL)),hL),mn=min(min(min(bL,dL),min(eL,fL)),hL);\n"
+"  float nz=1.0-0.5*saturate(abs(.25*(bL+dL+fL+hL)-eL)/max(mx-mn,1e-5));\n"
+"  float3 mn4=min(min(b,d),min(f,h)),mx4=max(max(b,d),max(f,h));\n"
+"  float3 hitMin=mn4/max(4.0*mx4,1e-5),hitMax=(1.0-mx4)/min(4.0*mn4-4.0,-1e-5);\n"
+"  float3 lr=max(-hitMin,hitMax); float l=max(-0.1875,min(max(max(lr.r,lr.g),lr.b),0.0))*con*nz;\n"
+"  return max((l*(b+d+f+h)+e)/(4.0*l+1.0),0.0);\n"
+"}\n"
 RF_SCENE_STYLE_HLSL
 RF_GRADE_HLSL
 "float3 Grade(float3 c) {\n"
@@ -38,8 +55,8 @@ RF_GRADE_HLSL
 // precomputed on the CPU (ColorVision.h) and arrives row-major in cvRow0..2; the shader only transforms.
 // The exact piecewise sRGB curve is used, not pow(2.2): the error of the approximation is ~2/255 in the
 // darks, which is the same order as the correction itself on near-neutral colours.
-"float3 CvSrgbToLinear(float3 c) { c = saturate(c); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }\n"
-"float3 CvLinearToSrgb(float3 c) { c = saturate(c); return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }\n"
+"float3 CvSrgbToLinear(float3 c) { return SrgbDecode(saturate(c)); }\n"
+"float3 CvLinearToSrgb(float3 c) { return SrgbEncode(saturate(c)); }\n"
 "float3 ColorVision(float3 c) {\n"
 "  if (colorVision == 0) return c;\n"                      // uniform branch: mode 0 is a bit-exact bypass
 "  float3 v = styleLinear != 0 ? max(c, 0.0) : CvSrgbToLinear(c);\n"
@@ -49,14 +66,8 @@ RF_GRADE_HLSL
 "  return styleLinear != 0 ? max(d, 0.0) : CvLinearToSrgb(d);\n"
 "}\n"
 "[numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID) {\n"
-"  if(id.x>=W||id.y>=H)return; int2 p=int2(id.xy); float3 e=L(p), c=e;\n"
-"  if(sharpness>0.0){ float3 b=L(p+int2(0,-1)),d=L(p+int2(-1,0)),f=L(p+int2(1,0)),h=L(p+int2(0,1));\n"
-"    float bL=b.b*.5+(b.r*.5+b.g),dL=d.b*.5+(d.r*.5+d.g),eL=e.b*.5+(e.r*.5+e.g);\n"
-"    float fL=f.b*.5+(f.r*.5+f.g),hL=h.b*.5+(h.r*.5+h.g); float mx=max(max(max(bL,dL),max(eL,fL)),hL),mn=min(min(min(bL,dL),min(eL,fL)),hL);\n"
-"    float nz=1.0-0.5*saturate(abs(.25*(bL+dL+fL+hL)-eL)/max(mx-mn,1e-5));\n"
-"    float3 mn4=min(min(b,d),min(f,h)),mx4=max(max(b,d),max(f,h));\n"
-"    float3 hitMin=mn4/max(4.0*mx4,1e-5),hitMax=(1.0-mx4)/min(4.0*mn4-4.0,-1e-5);\n"
-"    float3 lr=max(-hitMin,hitMax); float l=max(-0.1875,min(max(max(lr.r,lr.g),lr.b),0.0))*con*nz; c=(l*(b+d+f+h)+e)/(4.0*l+1.0); }\n"
+"  if(id.x>=W||id.y>=H)return; int2 p=int2(id.xy);\n"
+"  float3 c=sharpness>0.0 ? StyleLinear(RcasDisp(p)) : L(p);\n"
 "  dst[id.xy]=float4(ColorVision(Adjust(p,Grade(Stylize(p,c)))),src.Load(int3(p,0)).a); }\n";
 
 // NIS sharpen-only: the NIS_Main.hlsl example's bindings + NVSharpen entry. Block/group sizes = NISOptimizer(isUpscaling=false,

@@ -23,27 +23,25 @@ inline bool GradeEnabled(const GradeParams& g)
         || g.exposure != 0.0f || g.brightness != 0.0f || g.saturationDelta != 0.0f || g.vibrance != 0.0f;
 }
 
-// Included after RF_SCENE_STYLE_HLSL (uses L(), StyleDisplay/StyleLinear/StyleLuma/StyleBlockCentre). Every stage
-// branches on a per-dispatch uniform, `!= 0` throughout, so an Off knob is a bit-exact bypass and costs nothing.
-// Display-referred maths on both colour-space paths (the FP16-linear path goes through the same pow(2.2) pair as
-// Stylize); only negatives are clipped, a UNORM UAV clamps the top on store and FP16 keeps overbrights.
+// Included after RF_SCENE_STYLE_HLSL (uses L(), SrgbEncode/SrgbDecode, StyleDisplay/StyleLinear/StyleLuma/StyleBlockCentre).
+// Every stage branches on a per-dispatch uniform, `!= 0` throughout, so an Off knob is a bit-exact bypass and costs nothing.
+// Exposure runs in linear light on both paths; remaining stages run in exact sRGB display space (preserving FP16 overbrights).
 // Order: Exposure -> Levels -> Brightness -> Contrast -> Clarity -> Vibrance -> Saturation.
 #define RF_GRADE_HLSL R"hlsl(
 static const float2 kClarityTaps[12] = {
     float2(-0.326, -0.406), float2(-0.840, -0.074), float2(-0.696,  0.457), float2(-0.203,  0.621),
     float2( 0.962, -0.195), float2( 0.473, -0.480), float2( 0.519,  0.767), float2( 0.185, -0.893),
     float2( 0.507,  0.064), float2( 0.896,  0.412), float2(-0.322, -0.933), float2(-0.792, -0.598) };
-// Display-referred luma of the input at p: luma of the linear value, THEN one scalar gamma pow - not the luma of the
-// per-channel gamma-encoded colour (StyleLuma(StyleSample(p)) = three pows). The two differ (pow is not linear), but
-// the mask only needs a monotonic brightness estimate, and 13 scalar pows beat 39 per pixel.
-float ClarityLuma(int2 p) { float y = StyleLuma(max(L(p), 0.0)); return styleLinear != 0 ? pow(y, 1.0 / 2.2) : y; }
+// Display-referred luma of the unexposed source texture at p (exact sRGB on both D3D11 and D3D12 FP16).
+float ClarityLuma(int2 p) { return StyleLuma(StyleDisplay(L(p))); }
 float3 Adjust(int2 p, float3 c) {
     if (exposure == 0.0 && levelsBlack == 0.0 && whiteDrop == 0.0 && brightness == 0.0 && contrastDelta == 0.0
         && clarity == 0.0 && vibrance == 0.0 && saturationDelta == 0.0) return c;
-    float3 d = StyleDisplay(c);
-    // 1 EV = x2 in LINEAR light; on the display-referred value that is x exp2(EV / 2.2) (pow(c * 2^EV, 1/2.2)).
+    // 1 EV = x2 in LINEAR light (exact sRGB toe on D3D11 matches FP16 linear on D3D12).
     // ClarityLuma below reads the UNEXPOSED source texture, so its mask is relative and anchored pre-exposure.
-    if (exposure != 0.0) d *= exp2(exposure / 2.2);
+    float3 d = exposure != 0.0
+        ? SrgbEncode((styleLinear != 0 ? max(c, 0.0) : SrgbDecode(c)) * exp2(exposure))
+        : StyleDisplay(c);
     if (levelsBlack != 0.0 || whiteDrop != 0.0) d = max((d - levelsBlack) / max(1.0 - whiteDrop - levelsBlack, 1e-4), 0.0);
     // Midtone gamma, not an offset: black and white stay put, +1 lifts the mids (exponent 0.5), -1 sinks them (2).
     if (brightness != 0.0) d = pow(max(d, 0.0), exp2(-brightness));

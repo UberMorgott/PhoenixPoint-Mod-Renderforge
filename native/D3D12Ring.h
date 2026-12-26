@@ -77,8 +77,8 @@ struct D3D12Ring
     // previous submission has retired, which Begin() already waits for.
     UnityGraphicsD3D12ResourceState states[kRing][kStates];
 
-    // GPU timestamps, kStamps per list: 0 = Begin, 1 = after copy-in, 2 = after the upscale (+ sharpen), 3 = End
-    // (End() fills any stamp a caller skipped, so the deltas of a passthrough/create list are 0). Resolved into one
+    // GPU timestamps, kStamps per list: 0 = Begin, 1 = after copy-in, 2 = after the upscale / passthrough post-pass, 3 = End
+    // (End() fills any stamp a caller skipped, so the deltas of a plain copy/create list are 0). Resolved into one
     // persistently mapped READBACK buffer per slot and read in Begin() once that slot has retired (kRing frames
     // later), so no allocation and no stall per frame. Together with the CPU time Begin() spent waiting on the
     // slot's fences they feed the four EMAs (alpha 1/60 ~ a 60-frame window) Dlss_Timings reports.

@@ -117,17 +117,21 @@ namespace Renderforge
             catch (Exception ex) { PacingFailed(ex); }
         }
 
-        /// <summary>The previous frame was fed. True = the chain has prepared nothing for too long and was torn down.</summary>
+        /// <summary>The previous frame was fed. True = the chain has prepared nothing or stopped generating for too long and was torn down.</summary>
         private static bool Starved()
         {
             uint n = Native.Fg_PreparedCount();
-            if (n != preparedSeen) { preparedSeen = n; starved = 0; return false; }
+            bool prepared = n != preparedSeen;
+            if (prepared) preparedSeen = n;
+            bool generating = (Native.Fg_PacerState() & Native.FG_PACER_GENERATING) != 0;
+            if (prepared && generating) { starved = 0; return false; }
             if (starved++ == 0) starvedSince = Time.unscaledTime;
             if (starved < StarveFrames || Time.unscaledTime - starvedSince < StarveSeconds) return false;
             int prov = Native.Fg_Provider();
             failed |= 1 << prov;
-            lastReason = ProviderName(prov) + ": frames could not be prepared - see renderforge_fg.log";
-            RenderforgeMod.Instance?.Logger.LogError("FG " + ProviderName(prov) + " takes frames and prepares none (" + starved + " consecutive fed frames, "
+            string why = !prepared ? "frames could not be prepared" : "provider stopped generating frames";
+            lastReason = ProviderName(prov) + ": " + why + " - see renderforge_fg.log";
+            RenderforgeMod.Instance?.Logger.LogError("FG " + ProviderName(prov) + " " + why + " (" + starved + " consecutive fed frames, "
                 + (Time.unscaledTime - starvedSince).ToString("F1") + " s) - tearing the chain down, provider off for this session: " + Native.Fg_Status());
             starved = 0; flowing = false;
             starvedOut = true;                  // Pump tears down (same frame): the PlayerLoop is not edited from inside one of its systems
@@ -190,7 +194,12 @@ namespace Renderforge
         {
             flowing = false; fedThisFrame = false; unfed = IdleAfter; paceId = 0; starved = 0; preparedSeen = 0;
             try { Hook(on); }
-            catch (Exception ex) { hooked = false; RenderforgeMod.Instance?.Logger.LogError("FG pacing hook failed: " + ex); }
+            catch (Exception ex)
+            {
+                hooked = false;
+                if (on) PacingFailed(ex);
+                else RenderforgeMod.Instance?.Logger.LogError("FG pacing unhook failed: " + ex);
+            }
         }
 
         private static int forced = -1;
@@ -294,7 +303,16 @@ namespace Renderforge
             {
                 hooked = false;
                 try { Hook(true); }
-                catch (Exception ex) { hooked = false; RenderforgeMod.Instance?.Logger.LogError("FG pacing hook failed: " + ex); return; }
+                catch (Exception ex)
+                {
+                    hooked = false;
+                    PacingFailed(ex);
+                    wantMultiplier = 0;
+                    Release();
+                    Pacing(false);
+                    RenderforgeMod.ApplyFrameRate();
+                    return;
+                }
                 RenderforgeMod.Instance?.Logger.LogInfo("FG pacing systems were dropped from the PlayerLoop (frame " + Time.frameCount + ") - restored");
                 FrameStart();
             }
@@ -337,6 +355,8 @@ namespace Renderforge
                 lastRc = -1;
                 return;
             }
+            // Transient caps query failure (e.g. first init before SDK caps settle): retry without poisoning failed/unsupportedByMult.
+            if (rc == Native.FG_ERR_CAPS_UNAVAILABLE) return;
             if (rc == Native.FG_ERR_UNSUPPORTED_MULTIPLIER)
             {
                 uint caps = Caps;
@@ -357,6 +377,13 @@ namespace Renderforge
             builtMultiplier = wantMultiplier;
             Native.Fg_SetEnabled(1);
             Pacing(true);
+            if (pacingFailed)
+            {
+                wantMultiplier = 0;
+                Release();
+                RenderforgeMod.ApplyFrameRate();
+                return;
+            }
             RenderforgeMod.ApplyFrameRate();
             RenderforgeMod.Instance?.Logger.LogInfo("FG live: " + Native.Fg_Status());
         }

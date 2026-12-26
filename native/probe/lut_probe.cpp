@@ -16,6 +16,8 @@ using Microsoft::WRL::ComPtr;
 using Pixel = std::array<float, 4>;
 static void Check(HRESULT hr) { if (FAILED(hr)) throw std::runtime_error("D3D11 operation failed"); }
 static void Require(bool value, const char* why) { if (!value) throw std::runtime_error(why); }
+static float SrgbToLinear(float c) { c = c < 0.0f ? 0.0f : c; return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+static float LinearToSrgb(float c) { c = c < 0.0f ? 0.0f : c; return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f; }
 
 struct GradeProbe {
     ComPtr<ID3D11Device> device;
@@ -30,7 +32,7 @@ struct GradeProbe {
         Require(blob.Get() != nullptr, "Production grade HLSL did not compile");
         Check(device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader));
     }
-    std::vector<Pixel> Run(const std::vector<Pixel>& pixels, unsigned width, unsigned height, int preset, float strength, bool hdr = false) {
+    std::vector<Pixel> Run(const std::vector<Pixel>& pixels, unsigned width, unsigned height, int preset, float strength, bool hdr = false, const GradeParams& grade = GradeParams{}) {
         Require(pixels.size() == size_t(width) * height, "Input dimensions mismatch");
         D3D11_TEXTURE2D_DESC td = {};
         td.Width = width; td.Height = height; td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
@@ -47,9 +49,11 @@ struct GradeProbe {
         Check(device->CreateShaderResourceView(src.Get(), nullptr, &srv));
         Check(device->CreateUnorderedAccessView(dst.Get(), nullptr, &uav));
         alignas(16) unsigned char constants[256];
-        // Pack a valid grade first, then exercise the shader's strength-zero endpoint explicitly.
-        FillSharpenConstants(constants, DLSS_SHARPEN_RCAS, 0, width, height, preset, 1, hdr);
+        // Pack a valid grade first, then exercise preset/strength endpoints explicitly.
+        const bool forced = preset == 0 && !GradeEnabled(grade);
+        FillSharpenConstants(constants, DLSS_SHARPEN_RCAS, 0, width, height, forced ? 1 : preset, forced ? 1.0f : (preset ? 1.0f : 0.0f), hdr, SceneStyleParams{}, 0, grade);
         reinterpret_cast<float*>(constants)[1] = strength;
+        if (forced) reinterpret_cast<unsigned*>(constants)[4] = 0;
         D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = sizeof(constants); bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         D3D11_SUBRESOURCE_DATA initial = { constants, 0, 0 };
         ComPtr<ID3D11Buffer> cb;
@@ -92,11 +96,11 @@ int main(int argc, char** argv) {
         for (int b = 0; b < 17; ++b) for (int g = 0; g < 17; ++g) for (int r = 0; r < 17; ++r) {
             Pixel p = {r / 16.f, g / 16.f, b / 16.f, (r + g + b) / 48.f};
             cube.push_back(p);
-            linearCube.push_back({std::pow(p[0], 2.2f), std::pow(p[1], 2.2f), std::pow(p[2], 2.2f), p[3]});
+            linearCube.push_back({SrgbToLinear(p[0]), SrgbToLinear(p[1]), SrgbToLinear(p[2]), p[3]});
         }
         std::vector<Pixel> ramp, linearRamp;
         for (int i = 0; i <= 1024; ++i) {
-            float v = i / 1024.f, lv = std::pow(v, 2.2f);
+            float v = i / 1024.f, lv = SrgbToLinear(v);
             ramp.push_back({v, v, v, 0.37f});
             linearRamp.push_back({lv, lv, lv, 0.37f});
         }
@@ -116,9 +120,9 @@ int main(int argc, char** argv) {
                     Require(std::isfinite(fullLin[i][c]) && fullLin[i][c] >= 0 && fullLin[i][c] <= 5, "Nonfinite/out-of-range linear grade");
                     Require(std::abs(zero[i][c] - cube[i][c]) < 1e-6f && zeroLin[i][c] == linearCube[i][c], "Zero strength changed input");
                     Require(std::abs(half[i][c] - (cube[i][c] + full[i][c]) * 0.5f) < 1e-6f, "Blend not linear");
-                    // Display/linear parity: grading in FP16 linear (D3D12HalfColor) must match display-referred grading.
-                    float encFull = std::pow(fullLin[i][c] > 0.0f ? fullLin[i][c] : 0.0f, 1.0f / 2.2f);
-                    float encHalf = std::pow(halfLin[i][c] > 0.0f ? halfLin[i][c] : 0.0f, 1.0f / 2.2f);
+                    // Display/linear parity: grading in FP16 linear (D3D12HalfColor) must match display-referred grading via exact sRGB.
+                    float encFull = LinearToSrgb(fullLin[i][c]);
+                    float encHalf = LinearToSrgb(halfLin[i][c]);
                     Require(std::abs(encFull - full[i][c]) < 1e-4f, "hdr=true / hdr=false full-strength parity failed");
                     Require(std::abs(encHalf - half[i][c]) < 1e-4f, "hdr=true / hdr=false half-strength parity failed");
                 }
@@ -138,7 +142,25 @@ int main(int argc, char** argv) {
                 Require(bright[0][0] > 1 && bright[0][1] > 1 && bright[0][2] > 1, "FP overbright clipped");
             }
         }
-        printf("PASS: production HLSL on D3D11 WARP; 9 presets; 4913-color cube (hdr=false + hdr=true parity <=1e-4); alpha, finite range, blend endpoints, B&W equality, 1025-step monotonic ramps, FP overbrights.\n");
+        // Grade Exposure (+1 EV in linear light): on the sRGB linear toe (5/255), +1 EV must double to 10/255 on BOTH
+        // D3D11 (hdr=false) and D3D12 FP16 (hdr=true), matching across the full range and preserving FP16 overbrights.
+        {
+            GradeParams ev1; ev1.exposure = 1.0f;
+            const float g5 = 5.0f / 255.0f, g10 = 10.0f / 255.0f;
+            std::vector<Pixel> srgbIn = { {g5, g5, g5, 1}, {0.5f, 0.25f, 0.1f, 1} };
+            std::vector<Pixel> linIn  = { {SrgbToLinear(g5), SrgbToLinear(g5), SrgbToLinear(g5), 1},
+                                          {SrgbToLinear(0.5f), SrgbToLinear(0.25f), SrgbToLinear(0.1f), 1} };
+            auto outSrgb = probe.Run(srgbIn, 2, 1, 0, 0.0f, false, ev1);
+            auto outLin  = probe.Run(linIn,  2, 1, 0, 0.0f, true,  ev1);
+            for (int c = 0; c < 3; ++c) {
+                Require(std::abs(outSrgb[0][c] - g10) < 1e-4f, "Exposure +1 EV on sRGB 5/255 did not yield 10/255 (D3D11)");
+                Require(std::abs(LinearToSrgb(outLin[0][c]) - g10) < 1e-4f, "Exposure +1 EV on sRGB 5/255 did not yield 10/255 (D3D12)");
+                Require(std::abs(LinearToSrgb(outLin[1][c]) - outSrgb[1][c]) < 1e-4f, "Exposure +1 EV D3D11/D3D12 parity failed");
+            }
+            auto ob = probe.Run({Pixel{4.0f, 4.0f, 4.0f, 1.0f}}, 1, 1, 0, 0.0f, true, ev1);
+            Require(std::abs(ob[0][0] - 8.0f) < 1e-3f, "Exposure +1 EV did not double FP16 overbright");
+        }
+        printf("PASS: production HLSL on D3D11 WARP; 9 presets; 4913-color cube (exact sRGB hdr=false/true parity <=1e-4); Exposure +1 EV linear-light parity (5/255 -> 10/255); alpha, finite range, blend endpoints, B&W equality, 1025-step monotonic ramps, FP overbrights.\n");
         return 0;
     } catch (const std::exception& error) { fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 }

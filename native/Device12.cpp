@@ -238,7 +238,7 @@ struct Device12 : IDevice
             ep.InReset = fp.reset;
             ep.InMVScaleX = fp.mvScaleX;
             ep.InMVScaleY = fp.mvScaleY;
-            ep.InPreExposure = fp.preExposure;
+            ep.InPreExposure = fp.preExposure > 0.0f ? fp.preExposure : 1.0f;
             ep.InFrameTimeDeltaInMsec = fp.dtMs;
             owned.Enter(cl, color, depth, mv);
             ring.Stamp(1);
