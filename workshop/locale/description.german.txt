@@ -1,48 +1,60 @@
-[b]Renderforge bringt Phoenix Point unter Windows ein klareres Bild, flüssigere Bewegungen und mehr Kontrolle über die Grafik.[/b]
+[b]Renderforge bringt Phoenix Point unter Windows ein klareres Bild, flüssigere Bewegungen, schnellere Ladezeiten und ruckelfreies Gameplay mit Upscaling, Frame-Generierung, Engine-Optimierungen und Grafikreglern.[/b]
 
 [hr][/hr]
 
+[h1]Neu in v1.7.0[/h1]
+[list]
+[*][b]Leistungsoptimierungen:[/b] Live-Schalter bei verlustfreier Bildqualität. Beseitigt GC-Ruckler in Taktik, Geoscape und UI, beschleunigt KI-Züge und Ladezeiten; kompatibel mit TFTV & Multiplayer.
+[*][b]Fast-Boot & SSD-Speichercache:[/b] [i]Intro-Videos überspringen[/i] umgeht die ~9.5s unüberspringbare Intro-Sperre und ~96s Start-Videos und überlässt TFTV sauber den Vorrang. Ein dauerhafter SSD-Cache mit Prüfsumme beschleunigt das Einlesen manueller [code].zsav[/code]-Spielstände.
+[*][b]Optionale 4K-Regler & ~90+ Fixes:[/b] [i]Schattenkaskaden[/i] (Vanilla / Two), [i]Schneller Bloom[/i] (Off / On) sowie ~90+ Bugfixes in D3D11/D3D12, FG, UI-Lebenszyklus und Engine-Hotpaths.
+[*][b]Aktualisierte SDKs:[/b] NVIDIA DLSS 310.9.16, Streamline 2.14.16 (DLSS-G 310.9.16), NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2), Intel XeSS 3.0.2.
+[/list]
+
+[h1]Testsystem & Verifizierte Benchmarks (Vorher -> Nachher)[/h1]
+[b]Testsystem:[/b] AMD Ryzen 7 9800X3D, NVIDIA RTX 5070 Ti 16 GB (Treiber 617.14), 64 GB DDR5-6000, 2560x1440 @ 239 Hz, D3D12, Windows 11 LTSC.
+[list]
+[*][b]Start bis Hauptmenü (Vanilla/Light):[/b] 25.2s -> 12.9s ggü. sofortigem Esc-Skip (-49%; 9.6s im Leerlauf; 106s -> 9.6s unübersprungen, -91%).
+[*][b]Spielstand-Scan (32 Saves, SSD-Cache):[/b] 428 ms -> <1 Frame (3.9x schnellere Wanduhrzeit).
+[*][b]Geoscape-Reload (Geo -> Tac -> Geo):[/b] 16.6–22.5s -> 8.5–9.8s (-49%..-56%).
+[*][b]100-Einheiten-KI-Zug:[/b] 105.5s -> 84.4s (-20%, bis -30% unter CPU-Last), Gen2-GC -42%..-46%, Precalc -54%..-79%.
+[*][b]Taktik (1440p):[/b] +14%..+15% FPS (299 -> 341 statisch, 219 -> 252 aktives Schwenken+Wechseln), p99-Frametime -57%..-62%, 0 GC, Allokationen -92%.
+[*][b]Geoscape:[/b] 0 GC, Allokationen -85%..-95%, Max-Spike -46%.
+[*][b]Frame-Generierung (239 Hz physische Aufnahme):[/b] DLSS-G 2x/3x/4x (120/180/236 FPS), FSR-FG 2x (120), XeSS-FG 2x (120), HUD unverändert.
+[/list]
+
 [h1]Funktionen[/h1]
 [list]
-[*][b]Upscaling und Kantenglättung:[/b] stimme Bildqualität und Leistung mit DLSS Super Resolution, DLAA in nativer Auflösung, FSR oder XeSS ab. Auto wählt einen verfügbaren Upscaler für GPU und Renderer. Wechsel sind im laufenden Spiel möglich.
-[*][b]Frame-Generierung:[/b] flüssigere Bewegungen mit DLSS-G, FSR oder XeSS-FG bei 2x unter DirectX 12 mit aktivem Upscaler. DLSS-G bietet 3x/4x auf RTX 50. Standardmäßig aus.
-[*][b]Schärfung:[/b] NIS betont Details auch ohne Upscaler und erhält dabei die Kantenglättung des Spiels. Schärfe 0 schaltet den Effekt aus.
-[*][b]Texturdetails:[/b] automatische Anpassung hält Texturen beim Hochskalieren aus niedrigerer Auflösung detailreich.
-[*][b]LUT-Filter:[/b] wähle die Farbstimmung und Effektstärke für taktische Missionen und den Geoscape. Nur die Szene wird verändert; das HUD bleibt unverändert.
-[*][b]Szenenstile:[/b] Cartoon oder PixelArt für taktische Missionen und den Geoscape, mit regelbarer Stärke und PixelArt-Blockgröße. Das HUD bleibt unverändert.
-[*][b]Bildregler:[/b] passe Exposure, Black point, White point, Brightness, Contrast, Clarity, Vibrance und Saturation unter Options > Graphics live an. Nur die Szene in taktischen Missionen und auf dem Geoscape; das HUD bleibt unverändert. Tooltips nennen die Standardwerte.
-[*][b]Einfach zurücksetzen:[/b] eine Zeile unter Options > Graphics setzt alle Bild- und Detailoptionen von Renderforge zurück; der Tooltip listet sie auf. Renderer, Upscaler, Quality, Frame generation und Colour vision behalten deine Auswahl.
-[*][b]Farbsehkorrektur:[/b] Deuteranopie, Protanopie und Tritanopie lassen sich mit LUT-Filtern oder Szenenstilen kombinieren. Nur die Szene in taktischen Missionen und auf dem Geoscape; HUD und Menüs bleiben unverändert.
-[*][b]Detailoptionen:[/b] entferne dunkle Bildränder mit ausgeschalteter Vignette in taktischen Missionen und auf dem Geoscape. Wähle Very High für Schatten, 16x anisotrope Filterung für schräg betrachtete Flächen und mehr LOD-Details in der Ferne. Jede Option hat eine Vanilla-Stellung für den Wert des Grafikpresets.
-[*][b]Klare Geoscape-Marker:[/b] Standortmarker bleiben beim Drehen des Globus scharf: nach DLSS in Ausgabeauflösung gezeichnet, unter DirectX 11 ohne Frame-Generierung und Farbsehkorrektur. Sonst gilt der Vanilla-Pfad. Ohne Nachbearbeitung wirkt ihr Weiß etwas heller.
-[*][b]Renderer wählen:[/b] wechsle im Spiel zwischen DirectX 11 und DirectX 12; ein Neustart übernimmt die Änderung.
-[*][b]FPS-Steuerung:[/b] hebt die feste Bindung an 60 FPS auf; optionales Limit von 30–300 FPS, erzeugte Zwischenbilder eingeschlossen.
-[*][b]Übersichtliche Auflösungen:[/b] Options > Screen zeigt jede Bildschirmgröße einmal mit ihrer höchsten Bildwiederholrate.
-[*][b]Pixel-perfect UI:[/b] standardmäßig an für schärferen Text und Symbole in voller Auflösung. Pixelraster-Ausrichtung und UI-Texturen in voller Auflösung beseitigen die 1-Pixel-Randlinien, die Symbole anderer Mods wie TFTV zeigen können. Unter Options > Screen live abschaltbar.
-[*][b]Tastenkürzel:[/b] Ctrl+Alt+O zeigt das Leistungs-Overlay mit Renderer, Upscaler, Modus, Auflösung, Frame-Zeit und FPS, bei Frame-Generierung auch echte und angezeigte FPS. Ctrl+Alt+U schaltet den Upscaler aus/ein.
+[*][b]Upscaling & Kantenglättung:[/b] DLSS Super Resolution, natives DLAA, FSR oder XeSS. Auto wählt einen verfügbaren Upscaler für GPU und Renderer; Wechsel im laufenden Spiel.
+[*][b]Frame-Generierung:[/b] DLSS-G, FSR oder XeSS-FG bei 2x unter DirectX 12 mit aktivem Upscaler; DLSS-G bietet 3x/4x auf RTX 50. Standardmäßig aus.
+[*][b]Schärfung & Texturdetails:[/b] NIS funktioniert auch ohne Upscaler (behält Spiel-AA bei; 0 deaktiviert). Automatisches Mip-Bias hält hochskalierte Texturen scharf.
+[*][b]LUT-Filter, Szenenstile & Bildregler:[/b] Farbstimmungen, Cartoon/PixelArt (Stärke & Blockgröße) und 8 Live-Regler (Exposure, Black/White point, Brightness, Contrast, Clarity, Vibrance, Saturation) für Taktik & Geoscape. Nur die Szene; HUD bleibt unverändert. Eine Zeile setzt alle Bild- und Detailoptionen zurück, während Renderer, Upscaler, Quality, Frame generation und Colour vision erhalten bleiben.
+[*][b]Farbsehkorrektur:[/b] Deuteranopie, Protanopie und Tritanopie, kombinierbar mit LUTs oder Stilen. Nur die Szene; HUD und Menüs bleiben unverändert.
+[*][b]Detailoptionen:[/b] Vignette abschalten, Schatten Very High, 16x anisotrope Filterung, mehr LOD-Details, Schattenkaskaden (Vanilla / Two) und Schneller Bloom (Off / On). Vanilla stellt das Spiel-Preset wieder her.
+[*][b]Klare Geoscape-Marker:[/b] nach DLSS in Ausgabeauflösung unter D3D11 (ohne FG & Farbsehkorrektur); sonst Vanilla-Pfad. Ohne Nachbearbeitung wirkt Weiß etwas heller.
+[*][b]Renderer, FPS & Auflösungen:[/b] D3D11/D3D12 im Spiel wechseln (Neustart nötig), 60-FPS-Sperre aufheben oder 30–300 FPS inkl. generierter Frames begrenzen, übersichtliche Auflösungsliste mit höchster Bildwiederholrate.
+[*][b]Pixel-perfect UI:[/b] standardmäßig an für schärferen Text und volle Symbolauflösung; beseitigt 1-Pixel-Randlinien bei Mod-Symbolen (z. B. TFTV). Live umschaltbar unter Options > Screen.
+[*][b]Tastenkürzel:[/b] Ctrl+Alt+O zeigt das Leistungs-Overlay (Renderer, Upscaler, Modus, Auflösung, Frame-Zeit, echte/angezeigte FPS). Ctrl+Alt+U schaltet Upscaling ein/aus.
 [/list]
 
 [h1]Hardware und Renderer[/h1]
 [list]
-[*]DLSS / DLAA: NVIDIA GeForce RTX, DirectX 11 oder DirectX 12.
-[*]DLSS-G: NVIDIA RTX 40 oder neuer, DirectX 12; 3x/4x benötigen RTX 50.
-[*]FSR / XeSS-Upscaling und 2x Frame-Generierung: jede moderne GPU, DirectX 12.
-[*]NIS, LUT-Filter, Farbsehkorrektur, Mip-Bias, FPS-Steuerung und Overlay: jede unterstützte GPU, DirectX 11 oder DirectX 12.
-[*]Nachbearbeitung ohne Upscaler: auf NVIDIA RTX geprüft; AMD, Intel und GTX wurden noch keinem Kurztest unterzogen.
-[*]DirectX 11 ist Standard. DirectX 12 ist optional und experimentell; ein Auflösungswechsel kann DLSS deaktivieren.
-[*]Frame-Generierung braucht Fenster- oder rahmenlosen Modus; sie kann Latenz und Artefakte verursachen. DLSS-G pausiert, wenn das Spiel den Fokus verliert.
+[*]DLSS / DLAA: NVIDIA GeForce RTX (D3D11 oder D3D12). DLSS-G: RTX 40+ unter D3D12 (3x/4x benötigen RTX 50).
+[*]FSR / XeSS-Upscaling und 2x Frame-Generierung: jede moderne GPU, D3D12.
+[*]NIS, LUTs, Farbsehkorrektur, Mip-Bias, FPS-Steuerung, Leistungsoptimierungen und Overlay: jede unterstützte GPU, D3D11 oder D3D12.
+[*]Nachbearbeitung ohne Upscaler: auf NVIDIA RTX geprüft; AMD, Intel und GTX noch nicht kurzgetestet.
+[*]D3D11 ist Standard; D3D12 ist optional/experimentell (Auflösungswechsel kann DLSS deaktivieren). FG braucht Fenster-/rahmenlosen Modus, kann Latenz/Artefakte erzeugen; DLSS-G pausiert bei Fokusverlust.
 [/list]
 
 [h1]So geht's[/h1]
 [list=1]
-[*]Aktiviere Renderforge unter Mods und starte einmal neu. Nach einem Update kann ein weiterer Neustart nötig sein.
-[*]Options > Graphics: Renderer, Upscaler, Qualität, Frame-Generierung, Schärfe, Bildfilter und Detailoptionen.
-[*]Options > Screen: FPS-Limit und Pixel-perfect UI. Mods > Renderforge: nur Overlay- und Tastenkürzel-Einstellungen.
-[*]Alles gilt sofort, außer dem Renderer: auswählen, Apply drücken und Neustart bestätigen. Nicht unterstützte Optionen sind ausgegraut.
+[*]Aktiviere Renderforge unter Mods und starte einmal neu (nach Updates ggf. erneut).
+[*]Options > Graphics: Renderer, Upscaler, Qualität, FG, Schärfe, Filter, Regler und Detailoptionen.
+[*]Options > Screen: FPS-Limit und Pixel-perfect UI. Mods > Renderforge: Leistungsoptimierungen, Intro-Videos überspringen, Schattenkaskaden, Schneller Bloom, Overlay und Tastenkürzel.
+[*]Alles gilt sofort, außer Renderer (auswählen, Apply, Neustart) und Intro-Skip (nächster Start). Nicht unterstützte Optionen sind ausgegraut.
 [/list]
 
 [h1]Sprachen[/h1]
-Die Oberfläche folgt der Spielsprache: Englisch, Russisch, Chinesisch (vereinfacht), Französisch, Deutsch, Italienisch, Polnisch oder Spanisch. Tooltips erklären, wo die Einstellungen funktionieren.
+Die Oberfläche folgt der Spielsprache: Englisch, Russisch, Chinesisch (vereinfacht), Französisch, Deutsch, Italienisch, Polnisch oder Spanisch. Tooltips erklären den Wirkungsbereich.
 
 [h1]Fehler melden[/h1]
 [b]Melde Probleme über [url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/issues]GitHub Issues[/url].[/b] Die Vorlage fragt nach einem Overlay-Screenshot und Player.log. Steam-Kommentare lese ich selten; sie können unbeantwortet bleiben.
@@ -52,4 +64,4 @@ Die Oberfläche folgt der Spielsprache: Englisch, Russisch, Chinesisch (vereinfa
 [*][url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge]Quellcode[/url]
 [*][url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/releases]Releases und ZIP-Download[/url]: Full ZIP in den Mods-Ordner des Spiels entpacken, sodass Mods\Renderforge\ entsteht.
 [/list]
-Von Morgott. Lizenz: CC BY-NC 4.0. Die Laufzeitbibliotheken von NVIDIA DLSS/Streamline/NIS, AMD FidelityFX und Intel XeSS werden unter ihren eigenen Lizenzen weitergegeben. Keine Verbindung zu NVIDIA, AMD, Intel oder Snapshot Games.
+Von Morgott. Lizenz: CC BY-NC 4.0. Enthalten: NVIDIA DLSS 310.9.16 / Streamline 2.14.16 / NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2) und Intel XeSS 3.0.2 unter ihren eigenen Lizenzen. Keine Verbindung zu NVIDIA, AMD, Intel oder Snapshot Games.

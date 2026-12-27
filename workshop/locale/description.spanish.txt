@@ -1,55 +1,67 @@
-[b]Renderforge aporta una imagen más nítida, movimientos más fluidos y más control sobre los gráficos de Phoenix Point en Windows.[/b]
+[b]Renderforge aporta a Phoenix Point en Windows una imagen más nítida, movimientos más fluidos, cargas más rápidas y juego sin tirones con reescalado, generación de fotogramas, optimizaciones del motor y control gráfico.[/b]
 
 [hr][/hr]
 
+[h1]Novedades en v1.7.0[/h1]
+[list]
+[*][b]Optimizaciones de rendimiento:[/b] activación en directo sin pérdida visual. Elimina los tirones de GC en táctica, Geoscape e interfaz, acelera los turnos de IA y las cargas; compatible con TFTV y Multiplayer.
+[*][b]Inicio rápido y caché SSD de guardados:[/b] [i]Omitir vídeos de introducción[/i] salta el bloqueo inicial no omitible de ~9.5s y ~96s de cinemáticas, cediendo el control limpiamente a TFTV. Una caché SSD persistente con suma de comprobación acelera el escaneo de guardados manuales [code].zsav[/code].
+[*][b]Opciones 4K voluntarias y ~90+ correcciones:[/b] [i]Cascadas de sombras[/i] (Vanilla / Two), [i]Bloom rápido[/i] (Off / On) y ~90+ correcciones en D3D11/D3D12, FG, ciclo de vida de la UI y rutas críticas del motor.
+[*][b]SDK actualizados:[/b] NVIDIA DLSS 310.9.16, Streamline 2.14.16 (DLSS-G 310.9.16), NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2), Intel XeSS 3.0.2.
+[/list]
+
+[h1]Banco de pruebas y Benchmarks verificados (Antes -> Después)[/h1]
+[b]Equipo:[/b] AMD Ryzen 7 9800X3D, NVIDIA RTX 5070 Ti 16 GB (Controlador 617.14), 64 GB DDR5-6000, 2560x1440 @ 239 Hz, D3D12, Windows 11 LTSC.
+[list]
+[*][b]Arranque al menú principal (vanilla/light):[/b] 25.2s -> 12.9s frente a Esc instantáneo (-49%; 9.6s en reposo; 106s -> 9.6s sin omitir, -91%).
+[*][b]Escaneo de guardados (32 saves, caché SSD):[/b] 428 ms -> <1 fotograma (3.9x más rápido en tiempo real).
+[*][b]Recarga del Geoscape (Geo -> Tac -> Geo):[/b] 16.6–22.5s -> 8.5–9.8s (-49%..-56%).
+[*][b]Turno de IA con 100 actores:[/b] 105.5s -> 84.4s (-20%, hasta -30% bajo carga de CPU), Gen2 GC -42%..-46%, precálculo -54%..-79%.
+[*][b]Táctica (1440p):[/b] +14%..+15% FPS (299 -> 341 estático, 219 -> 252 paneo+ciclo), p99 -57%..-62%, 0 GC, asignaciones -92%.
+[*][b]Geoscape:[/b] 0 GC, asignaciones -85%..-95%, pico máx. -46%.
+[*][b]Generación de fotogramas (captura física 239 Hz):[/b] DLSS-G 2x/3x/4x (120/180/236 FPS), FSR-FG 2x (120), XeSS-FG 2x (120), HUD intacto.
+[/list]
+
 [h1]Funciones[/h1]
 [list]
-[*][b]Reescalado y antialiasing:[/b] equilibra nitidez y rendimiento con DLSS Super Resolution, DLAA a resolución nativa, FSR o XeSS. Auto elige un reescalador disponible para tu GPU y renderizador; puedes cambiarlo durante la partida.
-[*][b]Generación de fotogramas:[/b] movimientos más fluidos con DLSS-G, FSR o XeSS-FG a 2x en DirectX 12 con un reescalador activo. DLSS-G también ofrece 3x/4x en RTX 50. Desactivada por defecto.
-[*][b]Nitidez:[/b] ajusta el detalle con NIS incluso sin reescalador, conservando el antialiasing del juego. Pon la nitidez a 0 para desactivar el efecto.
-[*][b]Detalle de texturas:[/b] el ajuste automático conserva el detalle al reescalar desde una resolución inferior.
-[*][b]Filtros LUT:[/b] elige el ambiente de color y su intensidad en las misiones tácticas y el Geoscape. Solo cambia la escena; el HUD queda intacto.
-[*][b]Estilos de escena:[/b] dale un aspecto Cartoon o PixelArt a las misiones tácticas y al Geoscape. Ajusta la intensidad y el tamaño de los bloques PixelArt; el HUD queda intacto.
-[*][b]Controles de imagen:[/b] ajusta exposición, punto negro, punto blanco, brillo, contraste, claridad, intensidad de color y saturación en directo en Options > Graphics. Solo la escena, en misiones tácticas y el Geoscape; HUD intacto. Las ayudas indican los valores predeterminados.
-[*][b]Restablecimiento rápido:[/b] una fila en Options > Graphics restaura todos los ajustes de imagen y detalle de Renderforge; su ayuda los enumera. Renderer, Upscaler, Quality, Frame generation y Colour vision conservan tus elecciones.
-[*][b]Visión del color:[/b] las correcciones para deuteranopía, protanopía y tritanopía se combinan con filtros LUT o estilos de escena. Solo la escena, en misiones tácticas y el Geoscape; HUD y menús intactos.
-[*][b]Calidad gráfica:[/b] elimina los bordes oscuros desactivando la viñeta en misiones tácticas y el Geoscape. Elige sombras Very High, filtrado anisotrópico 16x para superficies nítidas en ángulos oblicuos y más detalle en modelos lejanos con LOD. Cada control tiene una posición Vanilla que restaura el valor del preajuste gráfico del juego.
-[*][b]Marcadores nítidos en el Geoscape:[/b] se mantienen claros al girar el globo, dibujados después de DLSS a la resolución de salida. En DirectX 11, con generación de fotogramas y corrección del color desactivadas; otras combinaciones usan la ruta original. Al omitir el posprocesado, sus blancos se ven algo más brillantes.
-[*][b]Elige el renderizador:[/b] cambia entre DirectX 11 y DirectX 12 desde el juego y reinicia para aplicar.
-[*][b]Control de FPS:[/b] elimina la fijación a 60 FPS; límite opcional de 30–300 FPS, incluidos los fotogramas generados.
-[*][b]Resoluciones sin duplicados:[/b] Options > Screen muestra cada tamaño una vez, con su mayor frecuencia de actualización.
-[*][b]Pixel-perfect UI:[/b] activado por defecto para texto más nítido e iconos a resolución completa. La alineación con la cuadrícula de píxeles y las texturas de interfaz a plena resolución eliminan las líneas de borde de 1 píxel que pueden mostrar los iconos de otros mods, como TFTV. Se desactiva en Options > Screen sin reiniciar.
-[*][b]Atajos:[/b] Ctrl+Alt+O muestra la superposición de rendimiento: renderizador, reescalador, modo, resolución, tiempo por fotograma y FPS, reales y presentados con generación activa. Ctrl+Alt+U desactiva/activa el reescalador.
+[*][b]Reescalado y antialiasing:[/b] DLSS Super Resolution, DLAA a resolución nativa, FSR o XeSS. Auto elige uno disponible; cambio en directo.
+[*][b]Generación de fotogramas:[/b] DLSS-G, FSR o XeSS-FG a 2x en D3D12 con reescalador activo; DLSS-G añade 3x/4x en RTX 50. Desactivada por defecto.
+[*][b]Nitidez y texturas:[/b] NIS funciona incluso sin reescalador (conservando el AA del juego; 0 desactiva). El sesgo mip automático conserva el detalle.
+[*][b]Filtros LUT, estilos y controles de imagen:[/b] ambientes de color, Cartoon/PixelArt (intensidad y tamaño de bloque) y 8 controles en directo (exposición, punto negro/blanco, brillo, contraste, claridad, intensidad y saturación) en táctica y Geoscape. Solo escena; HUD intacto. Una fila restablece imagen y detalle sin tocar Renderer, Upscaler, Quality, Frame generation ni Colour vision.
+[*][b]Visión del color:[/b] deuteranopía, protanopía y tritanopía, combinables con LUT o estilos. Solo escena; HUD y menús intactos.
+[*][b]Calidad gráfica:[/b] desactivar viñeta, sombras Very High, anisotrópico 16x, LOD, Cascadas de sombras (Vanilla / Two) y Bloom rápido (Off / On). Vanilla restaura el preajuste del juego.
+[*][b]Marcadores nítidos del Geoscape:[/b] dibujados tras DLSS a resolución de salida en D3D11 (sin FG ni corrección de color); otras combinaciones usan la ruta original. Sin posprocesado, los blancos brillan algo más.
+[*][b]Renderizador, FPS y resoluciones:[/b] cambio D3D11/D3D12 en el juego (reiniciar), elimina el tope de 60 FPS o limita a 30–300 FPS (incl. generados), lista sin duplicados a mayor Hz.
+[*][b]Pixel-perfect UI:[/b] activo por defecto para texto más nítido e iconos a plena resolución; elimina líneas de 1 px en iconos de otros mods (como TFTV). Cambia en directo en Options > Screen.
+[*][b]Atajos:[/b] Ctrl+Alt+O muestra la superposición de rendimiento (renderizador, reescalador, modo, resolución, tiempo de fotograma, FPS reales/presentados). Ctrl+Alt+U activa/desactiva el reescalador.
 [/list]
 
 [h1]Hardware y renderizador[/h1]
 [list]
-[*]DLSS / DLAA: NVIDIA GeForce RTX, DirectX 11 o DirectX 12.
-[*]DLSS-G: NVIDIA RTX 40 o posterior, DirectX 12; 3x/4x requieren RTX 50.
-[*]Reescalado FSR / XeSS y generación de fotogramas 2x: cualquier GPU moderna, DirectX 12.
-[*]NIS, filtros LUT, corrección del color, sesgo mip, controles de FPS y superposición: cualquier GPU compatible, DirectX 11 o DirectX 12.
-[*]Posprocesado sin reescalador: verificado en NVIDIA RTX; AMD, Intel y GTX aún no se han sometido a una prueba básica.
-[*]DirectX 11 es la opción predeterminada. DirectX 12 es opcional y experimental; cambiar la resolución puede desactivar DLSS.
-[*]La generación de fotogramas necesita modo ventana o sin bordes; puede añadir latencia y artefactos. DLSS-G se pausa cuando la ventana del juego pierde el foco.
+[*]DLSS / DLAA: NVIDIA GeForce RTX (D3D11 o D3D12). DLSS-G: RTX 40+ en D3D12 (3x/4x requieren RTX 50).
+[*]Reescalado FSR / XeSS y generación 2x: cualquier GPU moderna, D3D12.
+[*]NIS, LUT, visión del color, sesgo mip, FPS, optimizaciones y superposición: cualquier GPU compatible, D3D11 o D3D12.
+[*]Posprocesado sin reescalador: verificado en NVIDIA RTX; AMD, Intel y GTX aún pendientes de prueba básica.
+[*]D3D11 por defecto; D3D12 opcional/experimental (cambiar resolución puede desactivar DLSS). FG exige ventana/sin bordes, puede añadir latencia/artefactos; DLSS-G se pausa sin foco.
 [/list]
 
 [h1]Cómo usarlo[/h1]
 [list=1]
-[*]Activa Renderforge en Mods y reinicia una vez. Una actualización puede necesitar otro reinicio.
-[*]Options > Graphics: renderizador, reescalador, calidad, generación de fotogramas, nitidez, filtros y calidad gráfica.
-[*]Options > Screen: límite de FPS y Pixel-perfect UI. Mods > Renderforge: solo preferencias de superposición y atajos.
-[*]Los ajustes se aplican en directo salvo el renderizador: elígelo, pulsa Apply y acepta el reinicio. Las opciones incompatibles aparecen en gris.
+[*]Activa Renderforge en Mods y reinicia una vez (una actualización puede requerir otro reinicio).
+[*]Options > Graphics: renderizador, reescalador, calidad, FG, nitidez, filtros, controles y calidad gráfica.
+[*]Options > Screen: límite de FPS y Pixel-perfect UI. Mods > Renderforge: optimizaciones, omitir vídeos de intro, Cascadas de sombras, Bloom rápido, superposición y atajos.
+[*]Todo se aplica al instante salvo el renderizador (elegir, Apply, reiniciar) y los vídeos de intro (siguiente inicio). Lo incompatible aparece en gris.
 [/list]
 
 [h1]Idiomas[/h1]
-La interfaz sigue el idioma del juego: inglés, ruso, chino simplificado, francés, alemán, italiano, polaco o español. Las ayudas explican dónde funciona cada ajuste.
+Sigue el idioma del juego: inglés, ruso, chino simplificado, francés, alemán, italiano, polaco o español. Las ayudas indican dónde actúa cada ajuste.
 
 [h1]Informar de errores[/h1]
-[b]Comunica los problemas en [url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/issues]GitHub Issues[/url].[/b] La plantilla pide una captura de la superposición y Player.log. Leo los comentarios Steam con poca frecuencia; pueden quedarse sin respuesta.
+[b]Comunica problemas en [url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/issues]GitHub Issues[/url].[/b] La plantilla pide captura de la superposición y Player.log. Leo poco los comentarios de Steam y pueden quedar sin respuesta.
 
 [h1]Código, versiones y licencia[/h1]
 [list]
 [*][url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge]Código fuente[/url]
-[*][url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/releases]Versiones y descarga ZIP[/url]: extrae el Full ZIP en la carpeta Mods del juego para obtener Mods\Renderforge\.
+[*][url=https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/releases]Versiones y descarga ZIP[/url]: extrae el Full ZIP en Mods del juego para obtener Mods\Renderforge\.
 [/list]
-Por Morgott. Licencia: CC BY-NC 4.0. Las bibliotecas de ejecución NVIDIA DLSS/Streamline/NIS, AMD FidelityFX e Intel XeSS se redistribuyen bajo sus propias licencias. Sin afiliación con NVIDIA, AMD, Intel ni Snapshot Games.
+Por Morgott. Licencia: CC BY-NC 4.0. Incluye NVIDIA DLSS 310.9.16 / Streamline 2.14.16 / NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2) e Intel XeSS 3.0.2 bajo sus propias licencias. Sin afiliación con NVIDIA, AMD, Intel ni Snapshot Games.

@@ -1,7 +1,7 @@
 {
   "ID": "com.morgott.Renderforge",
   "AssemblyName": "Renderforge.dll",
-  "Version": "1.6.5",
+  "Version": "1.7.0",
   "Author": [
     { "Key": "English", "Value": "Morgott" }
   ],
@@ -9,7 +9,7 @@
     { "Key": "English", "Value": "Renderforge" }
   ],
   "Description": [
-    { "Key": "English", "Value": "DLSS / FSR / XeSS upscaling, DLAA, NIS sharpening, live LUT filters, colour vision correction (deuteranopia / protanopia / tritanopia), quality knobs (vignette off, very-high shadows, 16x anisotropic, LOD bias), a post pass that keeps working without an upscaler, DirectX 12 renderer switch, frame-rate limit and a benchmark overlay for Phoenix Point." }
+    { "Key": "English", "Value": "DLSS / FSR / XeSS upscaling, DLAA, Frame Generation (DLSS-G / FSR-FG / XeSS-FG), NIS sharpening, live LUT filters & image sliders, colour vision correction, lossless engine/UI/AI/loading performance fixes, fast-boot & SSD save cache, quality knobs, DirectX 12 switch, frame-rate limit and benchmark overlay for Phoenix Point." }
   ],
   "Dependencies": []
 }

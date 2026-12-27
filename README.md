@@ -4,18 +4,21 @@
 
 [![version](https://img.shields.io/github/v/release/UberMorgott/PhoenixPoint-Mod-Renderforge?include_prereleases&label=version&color=blue)](https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/releases/latest) [![downloads](https://img.shields.io/github/downloads/UberMorgott/PhoenixPoint-Mod-Renderforge/total?label=downloads&color=success)](https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/releases/latest) [![stars](https://img.shields.io/github/stars/UberMorgott/PhoenixPoint-Mod-Renderforge?label=stars&color=yellow)](https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/stargazers) [![Steam Workshop](https://img.shields.io/badge/Steam-Workshop-1b2838?logo=steam)](https://steamcommunity.com/sharedfiles/filedetails/?id=3796708495) [![bug report](https://img.shields.io/badge/bug_report-open_an_issue-critical)](https://github.com/UberMorgott/PhoenixPoint-Mod-Renderforge/issues/new/choose) [![license](https://img.shields.io/badge/license-CC_BY--NC_4.0-lightgrey)](LICENSE)
 
-Renderforge is a Phoenix Point mod for Windows that adds modern image reconstruction, sharpening, frame generation, frame-rate controls, and a useful performance overlay. Phoenix Point is a Unity game that normally uses Direct3D 11; Renderforge keeps that path and also makes an experimental Direct3D 12 path available for features that need it.
+Renderforge is a Phoenix Point mod for Windows that adds modern image reconstruction, sharpening, frame generation, frame-rate controls, engine and UI performance fixes, fast-boot startup with SSD save caching, and a performance overlay. Phoenix Point is a Unity game that normally uses Direct3D 11; Renderforge keeps that path and also makes an experimental Direct3D 12 path available for features that need it.
 
 ## What it does
 
-- **DLSS Super Resolution** provides Auto, Quality, Balanced, Performance, and Ultra Performance modes on supported NVIDIA RTX GPUs.
+- **DLSS Super Resolution** (NVIDIA DLSS `310.9.16`) provides Auto, Quality, Balanced, Performance, and Ultra Performance modes on supported NVIDIA RTX GPUs, with live **DLSS model** selection (Auto, transformer K/J/M/L, or legacy CNN E/F).
 - **DLAA** uses DLSS at native resolution for anti-aliasing instead of upscaling.
 - **Geoscape markers are drawn after reconstruction at output resolution, no ghosting.** The site icons, labels and counters on the globe, the destination rings and the aircraft skip the temporal upscaler entirely, so spinning the globe leaves no trails behind them - with frame generation on as well.
-- **FSR upscaling** provides cross-vendor upscaling and a native-resolution AA mode under Direct3D 12; the shipped AMD runtime runs FSR 4.1.1 on RDNA 3/4 and falls back to FSR 3.1.5 elsewhere.
-- **XeSS upscaling** runs on modern GPUs under Direct3D 12 and includes its additional Ultra Quality modes.
+- **FSR upscaling** (AMD FidelityFX `2.4.0`: Upscaler `4.1.2`, FG `4.0.2`) provides cross-vendor upscaling and a native-resolution AA mode under Direct3D 12; the shipped AMD runtime runs FSR 4 on RDNA 3/4 and falls back to FSR 3.1.5 elsewhere.
+- **XeSS upscaling** (Intel XeSS `3.0.2`: SR `2.0.2.68`, FG `1.3.1.78`, XeLL `1.3.2.10`) runs on modern GPUs under Direct3D 12 and includes its additional Ultra Quality modes.
 - **Live upscaler switching** lets you move between DLSS, FSR, and XeSS while playing, without restarting the game.
-- **Frame Generation** supports DLSS-G, FSR Frame Generation, and XeSS-FG under Direct3D 12: 2x everywhere it runs, and up to 4x with DLSS-G on RTX 50.
-- **NVIDIA Image Scaling sharpening** adds a separate 0–100 sharpness control (default 40), with 0 disabling the pass. Since 1.4.1 the sharpness slider is always enabled: setting Mode Off with Sharpness above 0 runs NIS on the vanilla frame while preserving the game's own anti-aliasing.
+- **Frame Generation** supports DLSS-G (Streamline `2.14.16` / DLSS-G `310.9.16`), FSR Frame Generation (`4.0.2`), and XeSS-FG (`1.3.1.78`) under Direct3D 12: 2x everywhere it runs, and up to 4x with DLSS-G on RTX 50.
+- **NVIDIA Image Scaling sharpening** (NIS `1.0.3`) adds a separate 0–100 sharpness control (default 40), with 0 disabling the pass. Since 1.4.1 the sharpness slider is always enabled: setting Mode Off with Sharpness above 0 runs NIS on the vanilla frame while preserving the game's own anti-aliasing.
+- **Engine & UI performance fixes** (`Performance fixes`, default ON under **Mods → Renderforge**, toggles live without restart) deliver 100% lossless visual parity while eliminating GC stutters and speeding up rendering, Tactical, Geoscape, loading/save serialization, and AI turns (TFTV and MP2 compatible).
+- **Fast-boot & SSD save cache** (`Skip intro movies`, default ON under **Mods → Renderforge**) bypasses vanilla's ~9.5 s unskippable intro lock and ~96 s unskipped startup cinematics (cleanly deferring to TFTV when enabled) and stores a persistent checksummed SSD metadata cache (`save-meta-v1.bin`) for `ManualSave` `.zsav` files so save-list scans complete in under a frame.
+- **Opt-in 4K / heavy-scene quality knobs** (`Shadow cascades`: Vanilla / Two; `Fast bloom`: Off / On — under **Mods → Renderforge**, default Vanilla / Off) let GPU-bound setups trade cascade count or bloom filter width for extra frame rate, with clean restore back to Vanilla.
 - **LUT filters** add nine original live colour grades after temporal reconstruction, in tactical missions and on the Geoscape: Realistic Desaturated, Neutral, Cinematic Bleach, Vivid, B&W Cinema, Noir, Amber Film, Arctic, and Vintage Sepia, with a 0–100 strength control and no bundled third-party assets. The interface stays ungraded.
 - **Automatic mip bias** keeps textures appropriately detailed when the game renders below the output resolution.
 - **Scene styles** provide Cartoon and PixelArt with live strength controls. PixelArt defaults to 4-pixel blocks and a moderate palette; block size remains adjustable from 2 to 16 actual output pixels. The filters run after reconstruction and preserve the output-resolution interface.
@@ -31,6 +34,25 @@ Renderforge is a Phoenix Point mod for Windows that adds modern image reconstruc
 
 The tactical and geoscape scenes are reconstructed; the interface remains at the output resolution. Renderforge also disables SMAA while an upscaler is active to avoid stacking two anti-aliasing passes.
 
+## Test bench & verified performance benchmarks
+
+Measured on:
+
+- **CPU / RAM**: AMD Ryzen 7 9800X3D, 64 GB DDR5-6000 CL30
+- **GPU / Driver**: NVIDIA GeForce RTX 5070 Ti 16 GB (Driver 617.14)
+- **Display / OS / API**: 2560x1440 @ 239 Hz, Windows 11 LTSC 26100, Direct3D 12
+
+| Workload | Before | After (v1.7.0) | Improvement & Verification |
+| --- | ---: | ---: | --- |
+| Cold boot → Main Menu (vanilla/light, vs instant Esc spam) | 25.2 s (`modToReady` 11.8 s) | 12.9 s (`modToReady` 2.0 s; 9.56 s quiet) | -48.9% (1.96x); unskipped: 106.1 s → 9.56 s (-91.0%, 11.1x) |
+| Save list scan (32 `.zsav`, 25 manual) | 427.8 ms engine | <1 frame (0.0 ms engine) | 3.88x wall clock via checksummed `save-meta-v1.bin` |
+| Geoscape reload (`Geo → Tac → Geo`, 417 retained roots) | 16.6 s (quiet) / 22.5 s (loaded) | 8.5 s (quiet) / 9.8 s (loaded) | -49.1% quiet / -56.3% (2.29x) loaded |
+| 100-actor AI turn (Nest, Turn 1) | 105.5 s (quiet) / 163.1 s (loaded) | 84.4 s (quiet) / 113.5 s (loaded) | -20.0% quiet / -30.4% loaded; Gen2 GC -42%..-46%, precalc -54%..-79% |
+| Tactical stationary (1440p Native+Post) | 299.0 FPS (p99 9.04 ms) | 340.6 FPS (p99 3.93 ms) | +13.9% FPS, -57% p99, 0 GC, alloc -92% (7.1 → 0.59 MB/s) |
+| Tactical active pan+cycle (1440p DLSS Q) | 218.7 FPS (p99 18.1 ms, max 38.8 ms) | 252.1 FPS (p99 6.83 ms, max 14.1 ms) | +15.3% FPS, -62% p99, -64% max, 0 GC, visual MAE 0.490 (control 0.471) |
+| Geoscape (paused / flying + hover) | GC stutters, max 14.3 ms | 0 GC, max 7.7 ms | -46% max spike, alloc -85%..-95%, visual MAE 1.32–1.74 (control 1.10–1.46) |
+| Frame Generation (DXGI 239 Hz physical proof) | 60 FPS base | DLSS-G 2x 120 / 3x 180 / 4x 236; FSR-FG 2x 120; XeSS-FG 2x 120 FPS | True sub-frame motion interpolation; HUD diff 0.000–0.002 |
+
 ## Requirements
 
 - Windows and Phoenix Point.
@@ -38,7 +60,7 @@ The tactical and geoscape scenes are reconstructed; the interface remains at the
 - The Steam version and the PPModEnabler/Doorstop path used by non-Steam Windows releases are supported.
 
 | Feature | GPU | Renderer |
-|---|---|---|
+| --- | --- | --- |
 | DLSS Super Resolution / DLAA | NVIDIA GeForce RTX | D3D11 or D3D12 |
 | DLSS-G frame generation | NVIDIA GeForce RTX 40 series or newer (2x; up to 4x on RTX 50) | D3D12 |
 | FSR upscaling | Any modern GPU | D3D12 |
@@ -78,19 +100,20 @@ Start Phoenix Point with mod support enabled, open **Main menu → Mods**, enabl
 
 ## Settings
 
-The regular controls live only in the normal game menus: renderer, upscaler, quality, frame generation, sharpness, LUT filter, LUT strength, colour vision, exposure, black/white point, brightness, contrast, clarity, vibrance, saturation, the reset button and scene styles are under **Options → Graphics**; the FPS limiter and pixel-perfect UI are under **Options → Screen**. They are deliberately not duplicated under **Mods → Renderforge**, which contains only overlay and hotkey preferences. Developer diagnostics are runtime-only and always reset to the production-tested values when the mod starts.
+The regular display and image controls live only in the normal game menus: renderer, upscaler, DLSS model, quality, frame generation, sharpness, LUT filter, LUT strength, colour vision, exposure, black/white point, brightness, contrast, clarity, vibrance, saturation, the reset button and scene styles are under **Options → Graphics**; the FPS limiter and pixel-perfect UI are under **Options → Screen**. They are deliberately not duplicated under **Mods → Renderforge**, which contains overlay, hotkey, performance fixes, fast-boot, and opt-in heavy-scene knob preferences. Developer diagnostics are runtime-only and always reset to the production-tested values when the mod starts.
 
 | Setting | Default | Notes |
-|---|---:|---|
+| --- | ---: | --- |
 | Renderer | Auto | Auto uses D3D11; changing renderer requires a restart. |
 | Upscaler | Auto | Picks an available provider for the current GPU and renderer. |
+| DLSS model | Auto | Auto picks transformer K (DLAA/Quality/Balanced), M (Performance), or L (Ultra Performance); or pin K/J/M/L (transformer) or E/F (legacy CNN). DLSS only, switches live. |
 | Quality | Auto | DLAA through 1200p, Quality through 2160p (4K), and Balanced above that. |
 | Frame generation | Off | 2x on a supported D3D12 setup with an upscaler active; 3x and 4x need DLSS-G on an RTX 50 GPU and are greyed out otherwise. |
 | Sharpness | 40 | Live 0–100 control; 0 disables sharpening. |
 | LUT filter | Off | Nine colour grades, including B&W Cinema, Noir, Amber Film, Arctic and Vintage Sepia, in tactical missions and on the Geoscape. Runs after reconstruction so it never enters temporal history; the HUD stays unchanged. |
 | LUT strength | 100 | Live 0–100 blend from the original image to the selected grade. |
 | Scene style | Off | Cartoon or PixelArt; live 0–100 strength, default 100. This is screen filtering, not a geometry replacement. |
-| Pixel block size | 2 | Actual output pixels; adjustable from 2 to 16. |
+| Pixel block size | 4 | Actual output pixels; adjustable from 2 to 16. |
 | Colour vision | Off | Deuteranopia, Protanopia or Tritanopia correction in tactical missions and on the Geoscape, at full strength. Scene only: the HUD and menus are drawn after this pass and stay uncorrected. |
 | Exposure | 0 | -40–40 in tenths of a stop (10 = +1 EV = twice the linear light); first stage of the chain. Live, scene only. |
 | Black point | 0 | Input black level, 0–40: pixels darker than this become black and the rest stretch (deeper shadows); 0 = off. Live, scene only. |
@@ -108,18 +131,24 @@ The regular controls live only in the normal game menus: renderer, upscaler, qua
 | Pixel-perfect UI | On | `Canvas.pixelPerfect` on every root screen-space overlay canvas (nested canvases inherit) plus `mipMapBias = log2(UI scale)` on every sprite texture (−0.585 at 1440p under the game's 4K UI reference; textures created later by other mods are pinned as they are created). Snaps interface elements to the pixel grid and samples icons from mip 0: sharper text at non-native UI scales (measured +2–7% edge contrast at 1440p) and no 1-pixel edge line on runtime-created mod icons (unpadded atlas sub-rect 138 → 0, Repeat-wrap full-rect 89 → 0 at every fractional position); animated panels may move in whole-pixel steps. Live, no restart; camera/world canvases untouched. A saved Off stays Off. |
 | Frame-rate limit | Off | Caps final presented FPS, including generated frames; enabling it disables VSync. |
 | Max presented FPS | 60 | Used only when the Renderforge limit is enabled; range 30–300. A live 2x/3x/4x FG chain automatically renders at 1/2, 1/3 or 1/4 of this ceiling. |
+| Performance fixes | On | **Mods → Renderforge.** Lossless engine, UI, GC, AI-turn, loading, and Geoscape optimizations. Toggles live without restart; TFTV and MP2 compatible. |
+| Skip intro movies | On | **Mods → Renderforge.** Skips the startup logo video and home screen intro cinematic on next launch; defers to TFTV if enabled. Persistent SSD metadata cache (`save-meta-v1.bin`) accelerates `ManualSave` list scans automatically. |
+| Shadow cascades | Vanilla | **Mods → Renderforge.** Opt-in 4K / heavy-scene knob: Vanilla keeps the preset's cascade count (4 on Ultra); Two caps directional shadow cascades to 2. |
+| Fast bloom | Off | **Mods → Renderforge.** Opt-in 4K / heavy-scene knob: Off keeps vanilla 13-tap bloom; On switches to Unity's faster 4-tap box filter (slightly wider glow). |
 | Benchmark overlay | Off | Toggle with `Ctrl+Alt+O`; default position is top centre. |
 
 ### Quality knobs
 
-Four settings the game itself never exposes, in **Options → Graphics**. Every one has a **Vanilla** position that restores the value the game's own graphics preset had set — switching a knob off does not leave the mod's value behind, and changing the graphics preset does not lose your choice.
+Four image-quality settings in **Options → Graphics** plus two opt-in 4K / heavy-scene performance knobs in **Mods → Renderforge** that the game itself never exposes. Every one has a **Vanilla** (or **Off**) position that restores the value the game's own graphics preset had set — switching a knob off does not leave the mod's value behind, and changing the graphics preset does not lose your choice.
 
-| Row | Values | What it does |
-|---|---|---|
-| Vignette | Vanilla / Off | Removes the darkened frame edges, in tactical missions and on the Geoscape. |
-| Shadow resolution | Vanilla / Very High | Raises the shadow map size above the preset's own tier. |
-| Anisotropic filtering | Vanilla / 16x | Forces 16 samples on every texture — sharper ground and walls at grazing angles. |
-| LOD detail | 0 (Vanilla) / 1.0 … 4.0 | Keeps higher-detail models at distance. |
+| Row | Location | Values | What it does |
+| --- | --- | --- | --- |
+| Vignette | Options → Graphics | Vanilla / Off | Removes the darkened frame edges, in tactical missions and on the Geoscape. |
+| Shadow resolution | Options → Graphics | Vanilla / Very High | Raises the shadow map size above the preset's own tier. |
+| Anisotropic filtering | Options → Graphics | Vanilla / 16x | Forces 16 samples on every texture — sharper ground and walls at grazing angles. |
+| LOD detail | Options → Graphics | 0 (Vanilla) / 1.0 … 4.0 | Keeps higher-detail models at distance. |
+| Shadow cascades | Mods → Renderforge | Vanilla / Two | Caps directional shadow cascades to 2 for higher FPS at 4K or in GPU-heavy scenes. |
+| Fast bloom | Mods → Renderforge | Off / On | Switches Bloom from 13-tap to Unity's faster 4-tap box filter (slightly wider glow, higher FPS at 4K). |
 
 Measured on an RTX 5070 Ti at 1440p in a 153-actor tactical scene at ~240 FPS: the costliest knob (Aniso 16x) adds ~8 pp GPU utilization; no knob measurably affects frame time or VRAM on this GPU. All knobs default to Vanilla.
 
