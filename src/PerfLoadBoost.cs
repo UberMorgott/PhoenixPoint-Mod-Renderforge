@@ -982,8 +982,11 @@ namespace Renderforge
             binWrite.CloseSection();
             binWrite.CloseSection();
 
-            _byteArrWrites++;
-            _byteArrBytes += len;
+            if (len > 0)
+            {
+                _byteArrWrites++;
+                _byteArrBytes += len;
+            }
             return false;
         }
 
@@ -1065,10 +1068,7 @@ namespace Renderforge
         {
             int len = bytes.Length;
             if (len == 0)
-            {
-                _byteArrReads++;
                 return;
-            }
 
             ReadStream.Section sec = binRead.CurrentSection;
             BinaryReader br = _binReadReaderRef(binRead);
@@ -1078,8 +1078,8 @@ namespace Renderforge
                 return;
             }
 
-            long readPos = (long)_sectionReadPosField.GetValue(sec);
-            long endPos = (long)_sectionEndPosField.GetValue(sec);
+            long readPos = _binSectionRefsVerified ? _secReadPosRef(sec) : (long)_sectionReadPosField.GetValue(sec);
+            long endPos = _binSectionRefsVerified ? _secEndPosRef(sec) : (long)_sectionEndPosField.GetValue(sec);
             if (readPos < 0L || readPos >= endPos)
             {
                 ReadByteArrayVanillaFallback(bytes, 0, elementType, reader);
@@ -1087,7 +1087,11 @@ namespace Renderforge
             }
 
             Stream baseStream = br.BaseStream;
-            baseStream.Position = readPos;
+            if (baseStream == null)
+            {
+                ReadByteArrayVanillaFallback(bytes, 0, elementType, reader);
+                return;
+            }
 
             int i = 0;
             bool useScratch = !_inBulkRead;
@@ -1095,6 +1099,7 @@ namespace Renderforge
             if (useScratch) _inBulkRead = true;
             try
             {
+                baseStream.Position = readPos;
                 const byte byteTag = (byte)BinStream.ValueType.Byte; // 0x03
                 while (i < len)
                 {
@@ -1134,19 +1139,30 @@ namespace Renderforge
                         break;
                 }
             }
+            catch (IOException)
+            {
+                // Preserve exact vanilla BinReadStream.ReadInternal IOException handling via fallback.
+            }
             finally
             {
                 if (useScratch) _inBulkRead = false;
             }
 
-            _sectionReadPosField.SetValue(sec, readPos);
-            baseStream.Position = readPos;
+            if (_binSectionRefsVerified)
+                _secReadPosRef(sec) = readPos;
+            else
+                _sectionReadPosField.SetValue(sec, readPos);
+            try { baseStream.Position = readPos; }
+            catch (IOException) { }
 
             if (i < len)
                 ReadByteArrayVanillaFallback(bytes, i, elementType, reader);
 
-            _byteArrReads++;
-            _byteArrBytes += len;
+            if (i > 0)
+            {
+                _byteArrReads++;
+                _byteArrBytes += i;
+            }
         }
 
         private static int ReadExact(Stream s, byte[] buf, int count)

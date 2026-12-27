@@ -149,6 +149,8 @@ namespace Renderforge
         public bool BloomFastMode = false;
         [ConfigField("Performance fixes", "Enables verified engine and UI performance optimizations (render, tactical and Geoscape hot paths). Applies live, no restart.")]
         public bool PerformanceFixes = true;
+        [ConfigField("Skip intro movies", "Skips the startup logo video and home screen intro cinematic on launch. Applies on next launch; defers to TFTV if enabled.")]
+        public bool SkipIntroMovies = true;
 
         // field ID -> (RU label, RU description); English comes from the attribute above.
         private static readonly Dictionary<string, string[]> Ru = new Dictionary<string, string[]>
@@ -189,6 +191,7 @@ namespace Renderforge
             { nameof(ShadowCascades), new[] { "Каскады теней", "«Как в игре» сохраняет число каскадов выбранного пресета (4 на Ультра); «Two» ограничивает каскады направленных теней до 2 для более высокого FPS в 4K и тяжёлых сценах." } },
             { nameof(BloomFastMode), new[] { "Быстрый Bloom", "Выкл — стандартный 13-точечный фильтр свечения; Вкл — более быстрый 4-точечный фильтр Unity (чуть шире ореол, выше FPS в 4K)." } },
             { nameof(PerformanceFixes), new[] { "Исправления производительности", "Включает проверенные оптимизации производительности движка и интерфейса (рендер, тактика и геоскейп). Применяется сразу, без перезапуска." } },
+            { nameof(SkipIntroMovies), new[] { "Пропуск вступительных роликов", "Пропускает логотип при запуске и вступительный ролик на главном экране. Применяется при следующем запуске; уступает TFTV, если он включён." } },
         };
 
         // ---- Language table: src\Localization\strings.csv, embedded as "Renderforge.strings.csv". Key = the English

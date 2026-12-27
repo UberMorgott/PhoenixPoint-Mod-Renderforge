@@ -90,6 +90,8 @@ namespace Renderforge
         private static readonly List<SuppressedDecalCam> SuppressedDecalCams = new List<SuppressedDecalCam>(2);
         // Cameras where PPv2 or MaterialDecals caused an observed 0 -> 1 DepthNormals transition; foreign bits are never cleared.
         private static readonly List<Camera> OwnedDepthNormalsCams = new List<Camera>(2);
+        private static readonly Type[] ForeignDepthNormalsEffectTypes = ResolveForeignDepthNormalsTypes();
+        private static readonly List<Component> ForeignEffectScratch = new List<Component>(4);
         private static readonly Camera.CameraCallback PreCullCallback = OnCameraPreCull;
         private static readonly Camera.CameraCallback PreRenderCallback = OnCameraPreRender;
         private static bool _cameraHooksSubscribed;
@@ -204,6 +206,48 @@ namespace Renderforge
             catch (Exception) { return null; }
         }
 
+        private static Type[] ResolveForeignDepthNormalsTypes()
+        {
+            string[] names =
+            {
+                "AmplifyOcclusionBase",
+                "UnityStandardAssets.ImageEffects.EdgeDetection",
+                "UnityStandardAssets.ImageEffects.ScreenSpaceAmbientOcclusion"
+            };
+            var list = new List<Type>(names.Length);
+            for (int i = 0; i < names.Length; i++)
+            {
+                Type t = AccessTools.TypeByName(names[i]);
+                if (t != null) list.Add(t);
+            }
+            return list.ToArray();
+        }
+
+        private static bool HasForeignDepthNormalsEffect(Camera cam)
+        {
+            if (!cam) return false;
+            ForeignEffectScratch.Clear();
+            try
+            {
+                for (int i = 0; i < ForeignDepthNormalsEffectTypes.Length; i++)
+                {
+                    ForeignEffectScratch.Clear();
+                    cam.GetComponents(ForeignDepthNormalsEffectTypes[i], ForeignEffectScratch);
+                    for (int j = 0; j < ForeignEffectScratch.Count; j++)
+                    {
+                        Behaviour b = ForeignEffectScratch[j] as Behaviour;
+                        if (b != null && b.enabled)
+                            return true;
+                    }
+                }
+                return false;
+            }
+            finally
+            {
+                ForeignEffectScratch.Clear();
+            }
+        }
+
         // ------------------------------------------------------------------
         // Lifecycle & Stats
         // ------------------------------------------------------------------
@@ -214,6 +258,7 @@ namespace Renderforge
             WarmedDecalKeys.Clear();
             _decalWarmedSceneHandle = int.MinValue;
             PruneOwnedDepthNormalsCams();
+            ForeignEffectScratch.Clear();
             LightScratch.Clear();
 
             if (!PerfFixes.IsOn(PerfFixes.BitGpuBoost))
@@ -237,7 +282,7 @@ namespace Renderforge
                 }
             }
             // Re-suppress main camera's MaterialDecalsCamera immediately after an OFF -> ON toggle so frame 1 avoids
-            // a transition OnRenderImage blit and stale DepthNormals cleanup runs right away.
+            // a transition OnRenderImage blit and any owned stale DepthNormals cleanup runs right away.
             if (MaterialDecalsReady)
             {
                 Camera mainInst = MainCamera.Instance;
@@ -246,6 +291,8 @@ namespace Renderforge
                 if (!ReferenceEquals(mainCam, mainInst))
                     SuppressCameraMdcIfEnabled(mainCam);
             }
+            for (int i = SuppressedDecalCams.Count - 1; i >= 0; i--)
+                TryClearStaleDepthNormals(SuppressedDecalCams[i].Cam);
             if (SuppressedDecalCams.Count == 0)
             {
                 UnsubscribeCameraHooks();
@@ -363,6 +410,27 @@ namespace Renderforge
                 if (!c || ReferenceEquals(c, cam))
                     OwnedDepthNormalsCams.RemoveAt(i);
             }
+        }
+
+        private static void TryClearStaleDepthNormals(Camera cam)
+        {
+            if (!cam || !PerfFixes.IsOn(PerfFixes.BitGpuBoost)) return;
+            if ((cam.depthTextureMode & DepthTextureMode.DepthNormals) == 0)
+            {
+                ClearDepthNormalsOwned(cam);
+                return;
+            }
+            if (!IsDepthNormalsOwned(cam)) return;
+            if (FindSuppressedDecalCamIndex(cam) < 0) return;
+            if (cam.actualRenderingPath != RenderingPath.DeferredShading) return;
+            PostProcessLayer layer = cam.GetComponent<PostProcessLayer>();
+            if (layer == null || !layer.haveBundlesBeenInited) return;
+            if ((layer.cameraDepthFlags & DepthTextureMode.DepthNormals) != 0) return;
+            if (HasActiveMaterialDecals() || UsesClassicDynamicDecals() || HasForeignDepthNormalsEffect(cam)) return;
+
+            cam.depthTextureMode &= ~DepthTextureMode.DepthNormals;
+            ClearDepthNormalsOwned(cam);
+            _staleDepthFlagsCleared++;
         }
 
         private static void SuppressCameraMdcIfEnabled(Camera cam)
@@ -694,7 +762,7 @@ namespace Renderforge
                 return;
             if ((layer.cameraDepthFlags & DepthTextureMode.DepthNormals) != 0)
                 return;
-            if (HasActiveMaterialDecals() || UsesClassicDynamicDecals())
+            if (HasActiveMaterialDecals() || UsesClassicDynamicDecals() || HasForeignDepthNormalsEffect(cam))
                 return;
 
             cam.depthTextureMode &= ~DepthTextureMode.DepthNormals;

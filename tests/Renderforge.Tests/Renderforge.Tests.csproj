@@ -14,6 +14,7 @@
   <ItemGroup>
     <Compile Include="LocalizationTests.cs" />
     <Compile Include="HelperTests.cs" />
+    <Compile Include="PerfFastBootTests.cs" />
     <Compile Include="..\..\src\DlssMode.cs" Link="DlssMode.cs" />
     <Compile Include="..\..\src\PureLogic.cs" Link="PureLogic.cs" />
     <Compile Include="..\..\src\Localization\Csv.cs" Link="Localization\Csv.cs" />

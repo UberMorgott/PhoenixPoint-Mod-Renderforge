@@ -54,8 +54,8 @@ namespace Renderforge
         private bool suspended;             // level end: no generation until Resume (OnLevelStart / OnModEnabled)
         private bool copyAttached;          // cbCopy on the camera + Depth|MotionVectors forced (see NeedsMvDepth)
 
-        private bool depthModeSaved;
-        private DepthTextureMode savedDepthMode;
+        private const DepthTextureMode DriverDepthFlags = DepthTextureMode.Depth | DepthTextureMode.MotionVectors;
+        private int addedDepthMode;
         private bool aaSaved;
         private PostProcessLayer.Antialiasing savedAA;
 
@@ -503,7 +503,6 @@ namespace Renderforge
 
         private void AttachCamera()
         {
-            if (!depthModeSaved) { savedDepthMode = cam.depthTextureMode; depthModeSaved = true; }
             if (layer != null && !aaSaved) { savedAA = layer.antialiasingMode; aaSaved = true; }
             cam.AddCommandBuffer(CameraEvent.AfterEverything, cbEval);
             KeepCameraState();   // also adds cbCopy when MV/depth are consumed
@@ -530,7 +529,7 @@ namespace Renderforge
             {
                 // The depth source depends on the rendering path; a path switch mid-generation would feed colour as depth.
                 if (IsDeferred(cam) != copyDeferred) { BuildCopy(); resetNext = true; }
-                cam.depthTextureMode |= DepthTextureMode.Depth | DepthTextureMode.MotionVectors;
+                cam.depthTextureMode = (DepthTextureMode)ApplyDriverDepthFlags((int)cam.depthTextureMode, (int)DriverDepthFlags, ref addedDepthMode);
                 // Attached mid-generation: the MV/depth history so far is missing, so the first frame fed is a reset.
                 if (!copyAttached) { cam.AddCommandBuffer(CameraEvent.BeforeImageEffects, cbCopy); copyAttached = true; resetNext = true; }
             }
@@ -538,7 +537,8 @@ namespace Renderforge
             {
                 if (cbCopy != null) cam.RemoveCommandBuffer(CameraEvent.BeforeImageEffects, cbCopy);
                 copyAttached = false;
-                if (depthModeSaved) cam.depthTextureMode = savedDepthMode;
+                if (addedDepthMode != 0)
+                    cam.depthTextureMode = (DepthTextureMode)RestoreDriverDepthFlags((int)cam.depthTextureMode, ref addedDepthMode);
             }
             MotionVectorFilter.Set(copyAttached);   // spun props + decal volumes write no object motion while the pass is consumed
             // SMAA off only under a real upscaler (it replaces the AA); a passthrough generation keeps vanilla AA.
@@ -555,9 +555,11 @@ namespace Renderforge
                 if (cbCopy != null && copyAttached) cam.RemoveCommandBuffer(CameraEvent.BeforeImageEffects, cbCopy);
                 if (cbEval != null) cam.RemoveCommandBuffer(CameraEvent.AfterEverything, cbEval);
                 if (cam.targetTexture == colorRT) cam.targetTexture = null;
-                if (depthModeSaved) { cam.depthTextureMode = savedDepthMode; depthModeSaved = false; }
+                if (addedDepthMode != 0)
+                    cam.depthTextureMode = (DepthTextureMode)RestoreDriverDepthFlags((int)cam.depthTextureMode, ref addedDepthMode);
                 cam.ResetProjectionMatrix();
             }
+            addedDepthMode = 0;
             copyAttached = false;
             if (layer != null && aaSaved) { layer.antialiasingMode = savedAA; aaSaved = false; }
             if (present != null) present.enabled = false;

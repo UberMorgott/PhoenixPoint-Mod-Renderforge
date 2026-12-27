@@ -25,6 +25,7 @@ namespace Renderforge
         internal const int BitAiTurbo = 1 << 18;
         internal const int BitLoadBoost2 = 1 << 19;
         internal const int BitSceneBoost = 1 << 20;
+        internal const int BitFastBoot = 1 << 21;
 
         // #11 off by default until GPU mist convergence is verified (protects IsInMist, saves, MP2 MistSync).
         internal const int DefaultMask = ~BitMistPaused;
@@ -38,6 +39,7 @@ namespace Renderforge
         {
             ResetCore();
             PerfLoadBoost.Reset();
+            PerfFastBoot.Reset();
         }
 
         internal static void OnSceneChange()
@@ -72,6 +74,7 @@ namespace Renderforge
             PerfGpuBoost.AppendStats(sb);
             PerfLoadBoost.AppendStats(sb);
             PerfAiBoost.AppendStats(sb);
+            PerfFastBoot.AppendStats(sb);
             return sb.ToString();
         }
     }

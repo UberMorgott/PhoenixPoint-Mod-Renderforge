@@ -258,6 +258,47 @@ namespace Renderforge.Tests
         }
 
         [Fact]
+        public void DriverDepthFlagsNeverReAddClearedDepthNormalsAcrossPassthroughAndDetach()
+        {
+            const int Depth = 1;
+            const int DepthNormals = 2;
+            const int MotionVectors = 4;
+            const int DriverReq = Depth | MotionVectors;
+
+            // Camera starts with Depth | DepthNormals (e.g. PerfGpuBoost OFF); driver adds only MotionVectors.
+            int camMask = Depth | DepthNormals;
+            int added = 0;
+            camMask = DlssDriver.ApplyDriverDepthFlags(camMask, DriverReq, ref added);
+            Assert.Equal(Depth | DepthNormals | MotionVectors, camMask);
+            Assert.Equal(MotionVectors, added);
+
+            // PerfGpuBoost switches OFF -> ON and clears DepthNormals while driver is live.
+            camMask &= ~DepthNormals;
+            camMask = DlssDriver.ApplyDriverDepthFlags(camMask, DriverReq, ref added);
+            Assert.Equal(Depth | MotionVectors, camMask);
+            Assert.Equal(MotionVectors, added);
+
+            // Switch to passthrough (copy removal): only driver-owned MotionVectors cleared; DepthNormals stays off.
+            camMask = DlssDriver.RestoreDriverDepthFlags(camMask, ref added);
+            Assert.Equal(Depth, camMask);
+            Assert.Equal(0, added);
+
+            // Subsequent detach does not re-add DepthNormals or touch existing Depth.
+            camMask = DlssDriver.RestoreDriverDepthFlags(camMask, ref added);
+            Assert.Equal(Depth, camMask);
+
+            // Foreign effect setting DepthNormals while driver is live survives detach.
+            int cam2 = 0;
+            int added2 = 0;
+            cam2 = DlssDriver.ApplyDriverDepthFlags(cam2, DriverReq, ref added2);
+            Assert.Equal(DriverReq, added2);
+            cam2 |= DepthNormals;
+            cam2 = DlssDriver.RestoreDriverDepthFlags(cam2, ref added2);
+            Assert.Equal(DepthNormals, cam2);
+            Assert.Equal(0, added2);
+        }
+
+        [Fact]
         public void GeoMarkerCeilingBatchFinishesWithinFourFrames()
         {
             Assert.Equal(2, GeoMarkerOverlay.HorizonBatchSize(7));
