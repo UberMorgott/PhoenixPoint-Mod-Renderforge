@@ -5,9 +5,11 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text;
+using Base.Cameras;
 using Base.Core;
 using Base.Entities.Statuses;
 using Base.UI;
+using Base.Utils.Maths;
 using HarmonyLib;
 using I2.Loc;
 using PhoenixPoint.Common.Entities;
@@ -23,6 +25,7 @@ using PhoenixPoint.Tactical.Levels;
 using PhoenixPoint.Tactical.View;
 using PhoenixPoint.Tactical.View.ViewControllers.Inventory;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
@@ -41,6 +44,11 @@ namespace Renderforge
 
         private const int MistSettleFrames = 32;
 
+        // Precomputed constant LookRotation factors from FovControllableBehavior.Update();
+        // multiplied left-associatively with camRot to preserve vanilla float order.
+        private static readonly Quaternion FovLookUpBack = Quaternion.LookRotation(Vector3.up, Vector3.back);
+        private static readonly Quaternion FovLookRightUp = Quaternion.LookRotation(Vector3.right, Vector3.up);
+
         // Generation bumped on Reset() to invalidate per-instance ConditionalWeakTable caches cleanly.
         private static int _resetGen;
 
@@ -56,6 +64,10 @@ namespace Renderforge
         private static long _invFilterFastHits;
         private static long _i2AdditiveSkips;
         private static long _mistPausedSkips;
+        private static long _sunSkips;
+        private static long _fovBillboardSkips;
+        private static long _pxpediaHits;
+        private static long _geoCursorGuiSkips;
 
         // #3 UIObjectTrackersController.LateUpdate reusable sort scratch buffers (main-thread only).
         private static readonly List<RectTransform> _rectScratch = new List<RectTransform>(32);
@@ -123,6 +135,34 @@ namespace Renderforge
 
         private static readonly ConditionalWeakTable<MistRendererSystem, MistSettleState> _mistStates =
             new ConditionalWeakTable<MistRendererSystem, MistSettleState>();
+
+        // Batch 3 Geoscape scene-boost states (BitSceneBoost).
+        private sealed class SunState
+        {
+            internal long LastTicks;
+            internal float LastTilt;
+            internal Transform LastSeason;
+            internal Transform LastDayNight;
+            internal int Gen;
+            internal bool Valid;
+        }
+
+        private sealed class FovBillboardState
+        {
+            internal Quaternion LastCamRot;
+            internal Quaternion LastParentRot;
+            internal float LastProg;
+            internal GameObject[] LastObjects;
+            internal Dictionary<GameObject, Quaternion> LastRotations;
+            internal int LastCount;
+            internal int Gen;
+            internal bool Valid;
+        }
+
+        private static readonly ConditionalWeakTable<SunSystemController, SunState> _sunStates =
+            new ConditionalWeakTable<SunSystemController, SunState>();
+        private static readonly ConditionalWeakTable<FovControllableBehavior, FovBillboardState> _fovStates =
+            new ConditionalWeakTable<FovControllableBehavior, FovBillboardState>();
 
         static PerfUiGeo()
         {
@@ -244,6 +284,10 @@ namespace Renderforge
               .Append(",fltFast=").Append(_invFilterFastHits)
               .Append("] i2[addSkip=").Append(_i2AdditiveSkips)
               .Append("] mist[pauseSkip=").Append(_mistPausedSkips)
+              .Append("] scene[sunSkip=").Append(_sunSkips)
+              .Append(",fovSkip=").Append(_fovBillboardSkips)
+              .Append(",pxp=").Append(_pxpediaHits)
+              .Append(",guiCur=").Append(_geoCursorGuiSkips)
               .Append(']');
         }
 
@@ -602,6 +646,156 @@ namespace Renderforge
             _mistPausedSkips++;
             return false;
         }
+
+        // ------------------------------------------------------------------
+        // Batch 3 Geoscape lossless scene optimizations (BitSceneBoost)
+        // ------------------------------------------------------------------
+
+        internal static bool HandleSunSystemUpdate(
+            SunSystemController inst,
+            Timing levelTiming,
+            Transform seasonRotation,
+            Transform dayNightRotation)
+        {
+            if (inst == null) return true;
+            SunState state = _sunStates.GetOrCreateValue(inst);
+            if (!PerfFixes.IsOn(PerfFixes.BitSceneBoost) || levelTiming == null)
+            {
+                state.Valid = false;
+                return true;
+            }
+
+            long ticks = levelTiming.Now.TimeSpan.Ticks;
+            float tilt = inst.EarthAxisTilt;
+            if (state.Valid
+                && state.Gen == _resetGen
+                && state.LastTicks == ticks
+                && state.LastTilt == tilt
+                && ReferenceEquals(state.LastSeason, seasonRotation)
+                && ReferenceEquals(state.LastDayNight, dayNightRotation))
+            {
+                _sunSkips++;
+                return false;
+            }
+
+            state.Gen = _resetGen;
+            state.LastTicks = ticks;
+            state.LastTilt = tilt;
+            state.LastSeason = seasonRotation;
+            state.LastDayNight = dayNightRotation;
+            state.Valid = true;
+            return true;
+        }
+
+        private static bool ExactQuatEq(Quaternion a, Quaternion b)
+        {
+            return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+        }
+
+        internal static bool HandleFovBillboardUpdate(
+            FovControllableBehavior inst,
+            bool updateBillboard,
+            float billboardProgression,
+            CameraManager cameraManager,
+            Dictionary<GameObject, Quaternion> originalRotations)
+        {
+            if (inst == null) return true;
+            if (!PerfFixes.IsOn(PerfFixes.BitSceneBoost) || cameraManager == null || originalRotations == null)
+            {
+                FovBillboardState prev;
+                if (_fovStates.TryGetValue(inst, out prev)) prev.Valid = false;
+                return true;
+            }
+
+            GameObject[] objs = inst._billboardObjects;
+            if (objs == null || objs.Length == 0 || !updateBillboard)
+            {
+                FovBillboardState prev;
+                if (_fovStates.TryGetValue(inst, out prev)) prev.Valid = false;
+                return false;
+            }
+
+            Camera cam = cameraManager.Camera;
+            Transform parent = inst.transform.parent;
+            if (cam == null || parent == null)
+                return true;
+
+            Quaternion camRot = cam.transform.rotation;
+            Quaternion parentRot = parent.rotation;
+            int count = originalRotations.Count;
+
+            FovBillboardState state = _fovStates.GetOrCreateValue(inst);
+            if (state.Valid
+                && state.Gen == _resetGen
+                && state.LastProg == billboardProgression
+                && state.LastCount == count
+                && ReferenceEquals(state.LastObjects, objs)
+                && ReferenceEquals(state.LastRotations, originalRotations)
+                && ExactQuatEq(state.LastCamRot, camRot)
+                && ExactQuatEq(state.LastParentRot, parentRot))
+            {
+                _fovBillboardSkips++;
+                return false;
+            }
+
+            Quaternion targetRot = camRot * FovLookUpBack * FovLookRightUp * FovLookRightUp;
+            foreach (KeyValuePair<GameObject, Quaternion> kv in originalRotations)
+            {
+                if (kv.Key != null)
+                    kv.Key.transform.rotation = Quaternion.Slerp(parentRot * kv.Value, targetRot, billboardProgression);
+            }
+
+            state.Gen = _resetGen;
+            state.LastCamRot = camRot;
+            state.LastParentRot = parentRot;
+            state.LastProg = billboardProgression;
+            state.LastObjects = objs;
+            state.LastRotations = originalRotations;
+            state.LastCount = count;
+            state.Valid = true;
+            return false;
+        }
+
+        internal static bool HandlePhoenixpediaHasNewEntries(PhoenixpediaCategory cat, ref bool result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitSceneBoost) || cat == null)
+                return true;
+
+            List<PhoenixpediaEntry> entries = cat.Entries;
+            if (entries != null)
+            {
+                int count = entries.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    if (entries[i].IsNew)
+                    {
+                        result = true;
+                        _pxpediaHits++;
+                        return false;
+                    }
+                }
+            }
+            result = false;
+            _pxpediaHits++;
+            return false;
+        }
+
+        internal static bool HandleGeoSelectAtCursorPrefix(
+            GeoscapeView view,
+            ref GeoscapeSelectionInfo result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitSceneBoost) || view == null || EventSystem.current == null)
+                return true;
+
+            // Stateless GUI-first guard: identical to vanilla's `&& !IsCursorOverGui()` without running Physics.Raycast.
+            if (view.IsCursorOverGui())
+            {
+                result = new GeoscapeSelectionInfo { GlobePos = Utl.Vector3NaN, Actor = null };
+                _geoCursorGuiSkips++;
+                return false;
+            }
+            return true;
+        }
     }
 
     // ======================================================================
@@ -896,41 +1090,49 @@ namespace Renderforge
         }
     }
 
-    [HarmonyPatch]
-    internal static class MistRendererSystem_ProcessInstanceData_MoveNext_Patch
+    // ======================================================================
+    // Harmony Patches — Batch 3 Geoscape lossless scene optimizations (BitSceneBoost)
+    // ======================================================================
+
+    [HarmonyPatch(typeof(SunSystemController), "Update")]
+    internal static class SunSystemController_Update_SceneBoost_Patch
     {
-        private static readonly MethodInfo TargetMoveNext =
-            PerfUiGeo.FindEnumeratorMoveNext(typeof(MistRendererSystem), "ProcessInstanceData");
-
-        private static readonly Func<object, MistRendererSystem> OwnerGetter = ResolveOwnerGetter(TargetMoveNext?.DeclaringType);
-
-        private static Func<object, MistRendererSystem> ResolveOwnerGetter(Type smType)
+        static bool Prefix(
+            SunSystemController __instance,
+            Timing ____levelTiming,
+            Transform ____seasonRotation,
+            Transform ____dayNightRotation)
         {
-            if (smType == null) return null;
-            FieldInfo[] fields = smType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            for (int i = 0; i < fields.Length; i++)
-            {
-                if (fields[i].FieldType == typeof(MistRendererSystem))
-                {
-                    ParameterExpression pObj = Expression.Parameter(typeof(object), "sm");
-                    return Expression.Lambda<Func<object, MistRendererSystem>>(
-                        Expression.Field(Expression.Convert(pObj, smType), fields[i]),
-                        pObj).Compile();
-                }
-            }
-            return null;
+            return PerfUiGeo.HandleSunSystemUpdate(__instance, ____levelTiming, ____seasonRotation, ____dayNightRotation);
         }
+    }
 
-        static bool Prepare() => TargetMoveNext != null && OwnerGetter != null;
-
-        static MethodBase TargetMethod() => TargetMoveNext;
-
-        static void Postfix(object __instance)
+    [HarmonyPatch(typeof(FovControllableBehavior), "Update")]
+    internal static class FovControllableBehavior_Update_SceneBoost_Patch
+    {
+        static bool Prefix(
+            FovControllableBehavior __instance,
+            bool ____updateBillboard,
+            float ____billboardProgression,
+            CameraManager ____cameraManager,
+            Dictionary<GameObject, Quaternion> ____originalRotations)
         {
-            if (__instance == null || OwnerGetter == null) return;
-            MistRendererSystem owner = OwnerGetter(__instance);
-            if (owner != null)
-                PerfUiGeo.ResetMistSettle(owner);
+            return PerfUiGeo.HandleFovBillboardUpdate(__instance, ____updateBillboard, ____billboardProgression, ____cameraManager, ____originalRotations);
         }
+    }
+
+    [HarmonyPatch(typeof(PhoenixpediaCategory), nameof(PhoenixpediaCategory.HasNewEntries), MethodType.Getter)]
+    internal static class PhoenixpediaCategory_HasNewEntries_SceneBoost_Patch
+    {
+        static bool Prefix(PhoenixpediaCategory __instance, ref bool __result)
+            => PerfUiGeo.HandlePhoenixpediaHasNewEntries(__instance, ref __result);
+    }
+
+    [HarmonyPatch(typeof(GeoscapeView), nameof(GeoscapeView.SelectAtCursor), new[] { typeof(bool) })]
+    internal static class GeoscapeView_SelectAtCursor_SceneBoost_Patch
+    {
+        [HarmonyPriority(Priority.High)]
+        static bool Prefix(GeoscapeView __instance, ref GeoscapeSelectionInfo __result)
+            => PerfUiGeo.HandleGeoSelectAtCursorPrefix(__instance, ref __result);
     }
 }

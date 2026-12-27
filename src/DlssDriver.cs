@@ -116,6 +116,7 @@ namespace Renderforge
             switchPending = false;
             switchTo = UpscalerKind.Off;
             levelSweepPending = false;
+            mipReapplyAt = 0f;
             if (gen != Gen.Releasing) BeginRelease();
         }
 
@@ -168,6 +169,7 @@ namespace Renderforge
             suspended = true;
             wantMode = RenderforgeMode.Off;
             levelSweepPending = false;
+            mipReapplyAt = 0f;
             if (gen == Gen.Live || gen == Gen.Creating) BeginRelease();
         }
 
@@ -213,7 +215,9 @@ namespace Renderforge
 
         private void Update()
         {
-            if (Diagnostics.Sampling) Diagnostics.SampleFrame(Time.unscaledDeltaTime);
+            float frameDt = Time.unscaledDeltaTime;
+            if (Diagnostics.Sampling) Diagnostics.SampleFrame(frameDt);
+            if (Diagnostics.SpikeThresholdMs > 0f) Diagnostics.CheckSpike(frameDt);
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg != null && (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl))
                             && (Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)))
@@ -295,10 +299,12 @@ namespace Renderforge
                     resetNext = true;
                     AttachCamera();
                     float bias = passthrough ? 0f : Mathf.Log((float)renderW / outW, 2f);
+                    bool wasLevelLoad = levelSweepPending;
                     bool swept = MipBias.ApplyAndCheck(bias);
-                    if (levelSweepPending) { levelSweepPending = false; if (!swept) MipBias.Reapply(); }
-                    // Late-streamed level textures can load after Gen.Live: schedule one zero-GC resweep when MipBias is active.
-                    if ((MipBias.Enabled && bias != 0f) || MipBias.UiPin) mipReapplyAt = Time.unscaledTime + 2f;
+                    if (wasLevelLoad) { levelSweepPending = false; if (!swept) MipBias.Reapply(); }
+                    // Late-streamed level textures can load after Gen.Live: schedule the +2 s resweep only on level load,
+                    // not on mid-gameplay mode switches (avoids synchronous Resources.FindObjectsOfTypeAll hitch).
+                    if (wasLevelLoad && ((MipBias.Enabled && bias != 0f) || MipBias.UiPin)) mipReapplyAt = Time.unscaledTime + 2f;
                     break;
                 case Gen.Live:
                     if (cam == null) { Fail("scene camera destroyed while live"); break; }

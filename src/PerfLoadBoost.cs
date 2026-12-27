@@ -1,8 +1,12 @@
 using System;
+using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -17,26 +21,39 @@ using Base.Serialization;
 using Base.Serialization.General;
 using Base.Serialization.Streams;
 using Base.Utils;
+using Base.Utils.Dbg;
+using Base.Utils.Maths;
 using HarmonyLib;
 using PhoenixPoint.Common.Game;
+using PhoenixPoint.Common.Levels;
 using PhoenixPoint.Common.Levels.Params;
 using PhoenixPoint.Common.Saves;
 using PhoenixPoint.Common.UI;
+using PhoenixPoint.Geoscape;
 using PhoenixPoint.Geoscape.Entities;
+using PhoenixPoint.Geoscape.Entities.Sites;
 using PhoenixPoint.Geoscape.Events;
 using PhoenixPoint.Geoscape.Levels;
 using PhoenixPoint.Tactical.Levels;
+using PhoenixPoint.Tactical.Levels.Mist;
 using UnityEngine;
 
 namespace Renderforge
 {
-    /// <summary>Verified safe loading-screen and save/load accelerators (gated on PerfFixes.BitLoadBoost):
+    /// <summary>Verified safe loading-screen and save/load accelerators.
+    /// Batch 1 (gated on PerfFixes.BitLoadBoost):
     /// 1) TacticalNavLinkCreator EXIT rebuild skip (Playing->Loaded) + cached ProceduralNavLinks parent Transform,
     /// 2) GeoLevelController illustration roots retention across Tactical transitions (Hints, Research Icons, Site Encounters),
     /// 3) Application.backgroundLoadingPriority = ThreadPriority.High during Level.State.Loading (restored via Level.LoadCrt try/finally + SetState + Reset),
     /// 4) 2-entry full-byte-verified GZip decompression LRU cache for .zsav FileStream &amp; embedded MemoryStream reads,
     /// 5) Bulk byte[] binary serialization/deserialization fast-path (bit-for-bit [03, val] parity),
-    /// 6) DefRepository single-pass AssureGuid2Def, O(1) order-preserving GetAllDefs cache &amp; HashSet IsRuntimeDef.</summary>
+    /// 6) DefRepository single-pass AssureGuid2Def, O(1) order-preserving GetAllDefs cache &amp; HashSet IsRuntimeDef.
+    /// Batch 2 (gated on PerfFixes.BitLoadBoost2):
+    /// 7) AssetsManager.GetAssetReferencesFromObject cached per-Type reflection metadata &amp; public compiled getters + bounded leaf pruning,
+    /// 8) GeoLandNavigationData..ctor O(N^3)->O(V+E) order-preserving adjacency graph build,
+    /// 9) TacticalVoxelMatrix.GenerateVoxelMatrix fresh-map exact 1-hit Physics.RaycastNonAlloc (zero CastResult/buffer alloc),
+    /// 10) Serializer hot-paths: ReadEnum name map, BinReadStream unboxed primitive fast-paths, ReadCollection &amp; SerializationMember verified public compiled delegates,
+    /// 11) CommonDecorationsActivator EXIT skip, MistRendererSystem.HeightMapData cache &amp; Texture2D leak fix.</summary>
     internal static class PerfLoadBoost
     {
         private const int MaxGzipCacheEntries = 2;
@@ -57,6 +74,20 @@ namespace Renderforge
         private static long _byteArrBytes;
         private static long _defAllHits;
         private static long _defRuntimeHits;
+
+        // ---- Batch 2 stats (gated on PerfFixes.BitLoadBoost2)
+        private static long _assetWalkRoots;
+        private static long _assetWalkPruned;
+        private static long _geoNavSites;
+        private static long _geoNavEdges;
+        private static long _voxCastsRun;
+        private static long _srzEnumHits;
+        private static long _srzBinHits;
+        private static long _srzCollHits;
+        private static long _srzMemHits;
+        private static long _decExitSkips;
+        private static long _hmapHits;
+        private static long _hmapMisses;
 
         // =====================================================================
         // 1) TacticalNavLinkCreator — cached ProceduralNavLinks parent
@@ -1567,18 +1598,1634 @@ namespace Renderforge
         }
 
         // =====================================================================
+        // 7) Batch 2: AssetsManager.GetAssetReferencesFromObject (4-arg)
+        //    Cached per-Type reflection metadata ONLY (never values/deps)
+        // =====================================================================
+        private const int MaxLeafAnalysisDepth = 8;
+
+        private enum AssetFieldKind : byte
+        {
+            AssetRef = 0,
+            List = 1,
+            Object = 2
+        }
+
+        private struct CachedAssetField
+        {
+            public Func<object, object> Getter;
+            public Type FieldType;
+            public AssetFieldKind Kind;
+            public bool FieldIsSerializable;
+        }
+
+        private sealed class CachedAssetType
+        {
+            public CachedAssetField[] Fields;
+            public int PrunedCount;
+        }
+
+        internal static readonly MethodInfo AssetRefs4ArgMethod = FindAssetRefs4ArgMethod();
+
+        private static readonly Type _assetRefType = ResolveAssetRefType(AssetRefs4ArgMethod);
+
+        private static readonly Func<object, string> _getAssetGuidFn =
+            CompileObjectStringGetter(_assetRefType, "AssetGUID");
+
+        private static readonly Func<object, object, bool> _addAssetRefFn =
+            CompileHashSetAdd(AssetRefs4ArgMethod, _assetRefType);
+
+        private static readonly ConcurrentDictionary<Type, bool> _isSerializableCache =
+            new ConcurrentDictionary<Type, bool>();
+
+        private static readonly ConcurrentDictionary<Type, bool> _isLeafNoRefCache =
+            new ConcurrentDictionary<Type, bool>();
+
+        private static readonly ConcurrentDictionary<Type, CachedAssetType> _assetTypeCache =
+            new ConcurrentDictionary<Type, CachedAssetType>();
+
+        internal static bool AssetWalkReady =>
+            AssetRefs4ArgMethod != null
+            && _assetRefType != null
+            && _getAssetGuidFn != null
+            && _addAssetRefFn != null;
+
+        private static bool IsPublicAccessibleType(Type t)
+        {
+            if (t == null || t.IsByRef || t.IsPointer)
+                return false;
+            if (t.IsArray)
+                return IsPublicAccessibleType(t.GetElementType());
+            if (t.IsGenericType)
+            {
+                Type[] args = t.GetGenericArguments();
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (!IsPublicAccessibleType(args[i]))
+                        return false;
+                }
+            }
+            Type cur = t;
+            while (cur.IsNested)
+            {
+                if (!cur.IsNestedPublic)
+                    return false;
+                cur = cur.DeclaringType;
+                if (cur == null)
+                    return false;
+            }
+            return cur.IsPublic;
+        }
+
+        private static MethodInfo FindAssetRefs4ArgMethod()
+        {
+            MethodInfo[] methods = typeof(AssetsManager).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                MethodInfo m = methods[i];
+                if (m.Name != "GetAssetReferencesFromObject")
+                    continue;
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length == 4
+                    && ps[0].ParameterType == typeof(object)
+                    && ps[1].ParameterType.IsGenericType
+                    && ps[1].ParameterType.GetGenericTypeDefinition() == typeof(HashSet<>)
+                    && ps[2].ParameterType == typeof(HashSet<object>)
+                    && ps[3].ParameterType == typeof(Type[]))
+                {
+                    return m;
+                }
+            }
+            return null;
+        }
+
+        private static Type ResolveAssetRefType(MethodInfo method)
+        {
+            if (method == null) return null;
+            ParameterInfo[] ps = method.GetParameters();
+            if (ps.Length < 2 || !ps[1].ParameterType.IsGenericType) return null;
+            Type[] args = ps[1].ParameterType.GetGenericArguments();
+            return args.Length == 1 ? args[0] : null;
+        }
+
+        private static Func<object, string> CompileObjectStringGetter(Type ownerType, string propName)
+        {
+            if (ownerType == null || ownerType.IsValueType || !IsPublicAccessibleType(ownerType))
+                return null;
+            try
+            {
+                PropertyInfo prop = AccessTools.Property(ownerType, propName);
+                MethodInfo getter = prop != null ? prop.GetGetMethod(nonPublic: false) : null;
+                if (getter == null || !getter.IsPublic || getter.ReturnType != typeof(string))
+                    return null;
+                ParameterExpression pObj = Expression.Parameter(typeof(object), "o");
+                Expression call = Expression.Call(Expression.Convert(pObj, ownerType), getter);
+                return Expression.Lambda<Func<object, string>>(call, pObj).Compile();
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static Func<object, object, bool> CompileHashSetAdd(MethodInfo assetRefsMethod, Type elemType)
+        {
+            if (assetRefsMethod == null || elemType == null || !IsPublicAccessibleType(elemType))
+                return null;
+            try
+            {
+                Type hashSetType = assetRefsMethod.GetParameters()[1].ParameterType;
+                if (hashSetType.IsValueType || !IsPublicAccessibleType(hashSetType))
+                    return null;
+                MethodInfo addMethod = hashSetType.GetMethod("Add", new[] { elemType });
+                if (addMethod == null || !addMethod.IsPublic || addMethod.ReturnType != typeof(bool))
+                    return null;
+                ParameterExpression pSet = Expression.Parameter(typeof(object), "s");
+                ParameterExpression pItem = Expression.Parameter(typeof(object), "x");
+                Expression call = Expression.Call(
+                    Expression.Convert(pSet, hashSetType),
+                    addMethod,
+                    Expression.Convert(pItem, elemType));
+                return Expression.Lambda<Func<object, object, bool>>(call, pSet, pItem).Compile();
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static bool HasIListInterface(Type ft)
+        {
+            // Mirrors vanilla GetInterfaces().Any(i => typeof(IList).IsAssignableFrom(i)) exactly, including ft == typeof(IList).
+            Type[] ifaces = ft.GetInterfaces();
+            for (int i = 0; i < ifaces.Length; i++)
+            {
+                if (typeof(IList).IsAssignableFrom(ifaces[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsConcreteGenericList(Type t)
+        {
+            return t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>);
+        }
+
+        private static bool IsSerializableTypeCached(Type t)
+        {
+            bool cached;
+            if (_isSerializableCache.TryGetValue(t, out cached))
+                return cached;
+            // Exact vanilla parity: GetCustomAttribute<SerializableAttribute>() (NOT Type.IsSerializable).
+            bool val = t.GetCustomAttribute<SerializableAttribute>() != null
+                || typeof(ScriptableObject).IsAssignableFrom(t);
+            _isSerializableCache[t] = val;
+            return val;
+        }
+
+        private static bool IsLeafNoRefCached(Type t)
+        {
+            bool cached;
+            if (_isLeafNoRefCache.TryGetValue(t, out cached))
+                return cached;
+            HashSet<Type> visiting = new HashSet<Type>();
+            HashSet<Type> visitingGenericDefs = new HashSet<Type>();
+            bool val = ComputeIsLeafNoRef(t, visiting, visitingGenericDefs, 0);
+            _isLeafNoRefCache[t] = val;
+            return val;
+        }
+
+        private static bool ComputeIsLeafNoRef(
+            Type t,
+            HashSet<Type> visiting,
+            HashSet<Type> visitingGenericDefs,
+            int depth)
+        {
+            if (t.IsPrimitive || t == typeof(string) || t.IsEnum || t == typeof(decimal))
+                return true;
+            if (depth >= MaxLeafAnalysisDepth)
+                return false;
+            if (!t.IsSealed && !t.IsValueType)
+                return false;
+            if (_assetRefType.IsAssignableFrom(t) || HasIListInterface(t))
+                return false;
+            bool cached;
+            if (_isLeafNoRefCache.TryGetValue(t, out cached))
+                return cached;
+            if (!visiting.Add(t))
+                return false;
+
+            Type genericDef = t.IsGenericType ? t.GetGenericTypeDefinition() : null;
+            if (genericDef != null && !visitingGenericDefs.Add(genericDef))
+            {
+                visiting.Remove(t);
+                return false;
+            }
+
+            try
+            {
+                FieldInfo[] fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    Type ft = fields[i].FieldType;
+                    if (ft.IsPrimitive)
+                        continue;
+                    if (IsPrunableLeafList(ft, visiting, visitingGenericDefs, depth + 1))
+                        continue;
+                    if (!ComputeIsLeafNoRef(ft, visiting, visitingGenericDefs, depth + 1))
+                        return false;
+                }
+                return true;
+            }
+            finally
+            {
+                if (genericDef != null)
+                    visitingGenericDefs.Remove(genericDef);
+                visiting.Remove(t);
+            }
+        }
+
+        private static bool IsPrunableLeafList(
+            Type ft,
+            HashSet<Type> visiting,
+            HashSet<Type> visitingGenericDefs,
+            int depth)
+        {
+            if (depth >= MaxLeafAnalysisDepth)
+                return false;
+            Type elemType = null;
+            if (ft.IsArray)
+            {
+                elemType = ft.GetElementType();
+            }
+            else if (IsConcreteGenericList(ft))
+            {
+                elemType = ft.GetGenericArguments()[0];
+            }
+            if (elemType == null)
+                return false;
+            return elemType.IsPrimitive || ComputeIsLeafNoRef(elemType, visiting, visitingGenericDefs, depth + 1);
+        }
+
+        private static bool IsPrunableLeafListCached(Type ft)
+        {
+            Type elemType = null;
+            if (ft.IsArray)
+            {
+                elemType = ft.GetElementType();
+            }
+            else if (IsConcreteGenericList(ft))
+            {
+                elemType = ft.GetGenericArguments()[0];
+            }
+            if (elemType == null)
+                return false;
+            return elemType.IsPrimitive || IsLeafNoRefCached(elemType);
+        }
+
+        private static Func<object, object> CompileFieldGetter(FieldInfo fi)
+        {
+            if (!fi.IsPublic
+                || fi.DeclaringType == null
+                || fi.DeclaringType.IsValueType
+                || !IsPublicAccessibleType(fi.DeclaringType)
+                || !IsPublicAccessibleType(fi.FieldType))
+            {
+                return fi.GetValue;
+            }
+            try
+            {
+                ParameterExpression pObj = Expression.Parameter(typeof(object), "o");
+                Expression target = fi.IsStatic ? null : Expression.Convert(pObj, fi.DeclaringType);
+                Expression body = Expression.Convert(Expression.Field(target, fi), typeof(object));
+                return Expression.Lambda<Func<object, object>>(body, pObj).Compile();
+            }
+            catch (Exception)
+            {
+                return fi.GetValue;
+            }
+        }
+
+        private static CachedAssetType GetCachedAssetType(Type type)
+        {
+            CachedAssetType info;
+            if (_assetTypeCache.TryGetValue(type, out info))
+                return info;
+
+            FieldInfo[] fields = type.GetFields(BindingFlags.Instance | BindingFlags.Public);
+            List<CachedAssetField> kept = null;
+            int pruned = 0;
+
+            for (int i = 0; i < fields.Length; i++)
+            {
+                FieldInfo fi = fields[i];
+                Type ft = fi.FieldType;
+                if (ft.IsPrimitive)
+                {
+                    pruned++;
+                    continue;
+                }
+
+                AssetFieldKind kind;
+                if (_assetRefType.IsAssignableFrom(ft))
+                {
+                    kind = AssetFieldKind.AssetRef;
+                }
+                else if (HasIListInterface(ft))
+                {
+                    if (IsPrunableLeafListCached(ft))
+                    {
+                        pruned++;
+                        continue;
+                    }
+                    kind = AssetFieldKind.List;
+                }
+                else
+                {
+                    if (IsLeafNoRefCached(ft))
+                    {
+                        pruned++;
+                        continue;
+                    }
+                    kind = AssetFieldKind.Object;
+                }
+
+                if (kept == null)
+                    kept = new List<CachedAssetField>(fields.Length - i);
+
+                kept.Add(new CachedAssetField
+                {
+                    Getter = CompileFieldGetter(fi),
+                    FieldType = ft,
+                    Kind = kind,
+                    FieldIsSerializable = kind == AssetFieldKind.Object && IsSerializableTypeCached(ft)
+                });
+            }
+
+            info = new CachedAssetType
+            {
+                Fields = kept != null ? kept.ToArray() : Array.Empty<CachedAssetField>(),
+                PrunedCount = pruned
+            };
+            _assetTypeCache[type] = info;
+            return info;
+        }
+
+        private static bool IsTypeAllowed(Type type, Type[] allowedTypes)
+        {
+            for (int i = 0; i < allowedTypes.Length; i++)
+            {
+                if (allowedTypes[i].IsAssignableFrom(type))
+                    return true;
+            }
+            return false;
+        }
+
+        internal static bool HandleGetAssetReferencesPrefix(
+            object obj,
+            object refs,
+            HashSet<object> visitedObjects,
+            Type[] allowedTypes)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || !AssetWalkReady)
+                return true;
+            if (obj == null || refs == null || visitedObjects == null)
+                return true;
+
+            _assetWalkRoots++;
+            WalkAssetRefs(obj, refs, visitedObjects, allowedTypes);
+            return false;
+        }
+
+        private static void WalkAssetListItem(
+            object item,
+            object refs,
+            HashSet<object> visitedObjects,
+            Type[] allowedTypes)
+        {
+            if (item == null)
+                return;
+            Type itemType = item.GetType();
+            bool pass = allowedTypes == null
+                ? IsSerializableTypeCached(itemType)
+                : IsTypeAllowed(itemType, allowedTypes);
+            if (pass)
+                WalkAssetRefs(item, refs, visitedObjects, allowedTypes);
+        }
+
+        private static void WalkAssetRefs(
+            object obj,
+            object refs,
+            HashSet<object> visitedObjects,
+            Type[] allowedTypes)
+        {
+            if (!visitedObjects.Add(obj))
+                return;
+
+            if (_assetRefType.IsInstanceOfType(obj))
+            {
+                string guid = _getAssetGuidFn(obj);
+                if (!string.IsNullOrEmpty(guid))
+                    _addAssetRefFn(refs, obj);
+                return;
+            }
+
+            CachedAssetType typeInfo = GetCachedAssetType(obj.GetType());
+            _assetWalkPruned += typeInfo.PrunedCount;
+            CachedAssetField[] fields = typeInfo.Fields;
+
+            for (int i = 0; i < fields.Length; i++)
+            {
+                CachedAssetField f = fields[i];
+                if (f.Kind == AssetFieldKind.AssetRef)
+                {
+                    object val = f.Getter(obj);
+                    if (val != null)
+                        WalkAssetRefs(val, refs, visitedObjects, allowedTypes);
+                }
+                else if (f.Kind == AssetFieldKind.List)
+                {
+                    IList list = (IList)f.Getter(obj);
+                    if (list == null)
+                        continue;
+                    Array arr = list as Array;
+                    bool canIndex = arr != null
+                        ? (arr.Rank == 1 && arr.GetLowerBound(0) == 0)
+                        : IsConcreteGenericList(list.GetType());
+                    if (canIndex)
+                    {
+                        int count = list.Count;
+                        for (int k = 0; k < count; k++)
+                            WalkAssetListItem(list[k], refs, visitedObjects, allowedTypes);
+                    }
+                    else
+                    {
+                        foreach (object item in list)
+                            WalkAssetListItem(item, refs, visitedObjects, allowedTypes);
+                    }
+                }
+                else if (f.FieldIsSerializable
+                    || (allowedTypes != null && IsTypeAllowed(f.FieldType, allowedTypes)))
+                {
+                    object val = f.Getter(obj);
+                    if (val != null
+                        && (allowedTypes == null || IsTypeAllowed(val.GetType(), allowedTypes)))
+                    {
+                        WalkAssetRefs(val, refs, visitedObjects, allowedTypes);
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // 8) Batch 2: GeoLandNavigationData..ctor O(N^3) -> O(V + E)
+        // =====================================================================
+        internal static readonly ConstructorInfo GeoLandNavCtor = AccessTools.Constructor(
+            typeof(GeoLandNavigationData),
+            new[] { typeof(GeoSitesMapper), typeof(IList<GeoSite>) });
+
+        private static readonly FieldInfo _geoNavLandConnectedField =
+            AccessTools.Field(typeof(GeoLandNavigationData), "_landConnectedSites");
+
+        private static readonly FieldInfo _geoNavPosToSiteField =
+            AccessTools.Field(typeof(GeoLandNavigationData), "_posToSiteMap");
+
+        private static readonly AccessTools.FieldRef<GeoSitesMapper.GeoSiteEditorConnectionData, List<int>> _geoConnListRef =
+            CreateFieldRef<GeoSitesMapper.GeoSiteEditorConnectionData, List<int>>("_connections");
+
+        private static readonly AccessTools.FieldRef<GeoSitesMapper.GeoSiteLandPathData, Dictionary<int, int>> _geoSiteToListIdsRef =
+            CreateFieldRef<GeoSitesMapper.GeoSiteLandPathData, Dictionary<int, int>>("_siteToListIds");
+
+        internal static bool GeoNavReady =>
+            GeoLandNavCtor != null
+            && _geoNavLandConnectedField != null
+            && _geoNavPosToSiteField != null
+            && _geoConnListRef != null
+            && _geoSiteToListIdsRef != null;
+
+        internal static bool HandleGeoLandNavCtorPrefix(
+            GeoLandNavigationData instance,
+            GeoSitesMapper sitesMapper,
+            IList<GeoSite> sites)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || !GeoNavReady)
+                return true;
+            if (instance == null || sitesMapper == null || sites == null
+                || sitesMapper.GeoSitesPathData == null || sitesMapper.Sites == null)
+                return true;
+
+            int count = sites.Count;
+            var landConnected = new Dictionary<GeoSite, HashSet<GeoSite>>(count);
+            var posToSite = new Dictionary<Vector3, GeoSite>(count);
+            var idToIndex = new Dictionary<int, int>(count);
+
+            // Validate before mutating instance; any duplicate/null/unknown SiteId falls back cleanly to vanilla.
+            for (int i = 0; i < count; i++)
+            {
+                GeoSite s = sites[i];
+                if (s == null || posToSite.ContainsKey(s.WorldPosition) || landConnected.ContainsKey(s))
+                    return true;
+                posToSite.Add(s.WorldPosition, s);
+                landConnected.Add(s, new HashSet<GeoSite>());
+                if (s.SiteId != -1)
+                {
+                    if (idToIndex.ContainsKey(s.SiteId))
+                        return true;
+                    idToIndex.Add(s.SiteId, i);
+                }
+            }
+
+            sitesMapper.GeoSitesPathData.BuildIdsFromExisting(sitesMapper.Sites);
+            Dictionary<int, int> siteToListIds = _geoSiteToListIdsRef(sitesMapper.GeoSitesPathData);
+            List<GeoSitesMapper.GeoSiteEditorConnectionData> connections = sitesMapper.GeoSitesPathData.Connections;
+            if (siteToListIds == null || connections == null)
+                return true;
+
+            long edges = 0;
+            if (idToIndex.Count > 0)
+            {
+                List<int> targetIndices = new List<int>(16);
+                for (int i = 0; i < count; i++)
+                {
+                    GeoSite s = sites[i];
+                    if (s.SiteId == -1)
+                        continue;
+
+                    int listIdx;
+                    if (!siteToListIds.TryGetValue(s.SiteId, out listIdx)
+                        || listIdx < 0
+                        || listIdx >= connections.Count)
+                    {
+                        return true;
+                    }
+
+                    GeoSitesMapper.GeoSiteEditorConnectionData connData = connections[listIdx];
+                    List<int> connList = connData != null ? _geoConnListRef(connData) : null;
+                    if (connList == null)
+                        return true;
+
+                    targetIndices.Clear();
+                    for (int k = 0; k < connList.Count; k++)
+                    {
+                        int tid = connList[k];
+                        if (tid == -1)
+                            continue;
+                        int targetIdx;
+                        if (idToIndex.TryGetValue(tid, out targetIdx))
+                            targetIndices.Add(targetIdx);
+                    }
+
+                    // Sort target indices so HashSet<GeoSite> insertion order matches vanilla's ascending j loop identically.
+                    if (targetIndices.Count > 1)
+                        targetIndices.Sort();
+
+                    HashSet<GeoSite> set = landConnected[s];
+                    for (int t = 0; t < targetIndices.Count; t++)
+                    {
+                        if (set.Add(sites[targetIndices[t]]))
+                            edges++;
+                    }
+                }
+            }
+
+            _geoNavLandConnectedField.SetValue(instance, landConnected);
+            _geoNavPosToSiteField.SetValue(instance, posToSite);
+            _geoNavSites += count;
+            _geoNavEdges += edges;
+            return false;
+        }
+
+        // =====================================================================
+        // 9) Batch 2: TacticalVoxelMatrix.GenerateVoxelMatrix (fresh-map only)
+        //    Exact per-voxel 1-hit Physics.RaycastNonAlloc (0 per-voxel alloc)
+        // =====================================================================
+        private static readonly RaycastHit[] _voxHitBuf = new RaycastHit[1];
+
+        internal static readonly MethodInfo VoxelGenerateMethod = AccessTools.Method(
+            typeof(TacticalVoxelMatrix),
+            "GenerateVoxelMatrix",
+            new[] { typeof(Bounds) });
+
+        private static readonly AccessTools.FieldRef<TacticalVoxelMatrix, TacticalMap> _voxMapRef =
+            CreateFieldRef<TacticalVoxelMatrix, TacticalMap>("_map");
+
+        private static readonly AccessTools.FieldRef<TacticalVoxelMatrix, PhysicsCast> _voxCastRef =
+            CreateFieldRef<TacticalVoxelMatrix, PhysicsCast>("_floorsWallsCast");
+
+        private static readonly AccessTools.FieldRef<TacticalVoxelMatrix, Vector3Int> _voxDimsRef =
+            CreateFieldRef<TacticalVoxelMatrix, Vector3Int>("_dimensions");
+
+        private static readonly AccessTools.FieldRef<TacticalVoxelMatrix, TacticalVoxel[]> _voxVoxelsRef =
+            CreateFieldRef<TacticalVoxelMatrix, TacticalVoxel[]>("_voxels");
+
+        private static readonly AccessTools.FieldRef<TacticalVoxelMatrix, TacticalVoxel> _voxFirstVoxelRef =
+            CreateFieldRef<TacticalVoxelMatrix, TacticalVoxel>("_firstVoxel");
+
+        private static readonly Action<TacticalVoxelMatrix, Bounds> _voxSetBoundsFn =
+            CreateMethodDelegate<Action<TacticalVoxelMatrix, Bounds>>(
+                AccessTools.PropertySetter(typeof(TacticalVoxelMatrix), nameof(TacticalVoxelMatrix.Bounds)));
+
+        private static readonly Action<TacticalVoxelMatrix> _voxLoadSoundBanksFn =
+            CreateMethodDelegate<Action<TacticalVoxelMatrix>>(
+                AccessTools.Method(typeof(TacticalVoxelMatrix), "LoadVoxelSoundBanks", Type.EmptyTypes));
+
+        internal static bool VoxelGenReady =>
+            VoxelGenerateMethod != null
+            && _voxMapRef != null
+            && _voxCastRef != null
+            && _voxDimsRef != null
+            && _voxVoxelsRef != null
+            && _voxFirstVoxelRef != null
+            && _voxSetBoundsFn != null
+            && _voxLoadSoundBanksFn != null;
+
+        internal static bool HandleGenerateVoxelMatrixPrefix(TacticalVoxelMatrix matrix, Bounds bounds)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || !VoxelGenReady || matrix == null)
+                return true;
+            if (matrix.VoxelMatrixData == null)
+                return true;
+
+            TacticalMap map = _voxMapRef(matrix);
+            PhysicsCast cast = _voxCastRef(matrix);
+            if (map == null || cast == null)
+                return true;
+            // Only replace the standard shape-less unfiltered downward raycast.
+            if (cast.Shape != null || cast.FilterPredicate != null || cast.OrderByFunc != null)
+                return true;
+
+            Bounds bounds2 = matrix.Bounds;
+            Bounds bounds3 = new Bounds
+            {
+                min = new Vector3(
+                    Mathf.CeilToInt(bounds.min.x - 0.5f),
+                    (float)Mathf.FloorToInt(bounds.min.y / 2.4f) * 2.4f,
+                    Mathf.CeilToInt(bounds.min.z - 0.5f)),
+                max = new Vector3(
+                    Mathf.FloorToInt(bounds.max.x + 0.5f),
+                    (float)Mathf.CeilToInt(bounds.max.y / 2.4f) * 2.4f,
+                    Mathf.FloorToInt(bounds.max.z + 0.5f))
+            };
+            bool flag = Utl.Equals(bounds2, bounds3, 0.01f);
+            Bounds activeBounds = flag ? bounds2 : bounds3;
+
+            int dimX = Mathf.FloorToInt(activeBounds.size.x);
+            int dimZ = Mathf.FloorToInt(activeBounds.size.z);
+            int dimY = Mathf.FloorToInt(activeBounds.size.y / 2.4f * (float)matrix.VoxelMatrixData.VerticalBlobsPerFloor);
+            if (dimX < 0 || dimY < 0 || dimZ < 0)
+                return true;
+
+            int expectedLen = dimX * dimY * dimZ;
+            TacticalVoxel[] existing = _voxVoxelsRef(matrix);
+            // Save deserialization path stays 100% vanilla.
+            if (existing != null && flag && existing.Length == expectedLen)
+                return true;
+
+            List<Vector3> list = TacticalMap.PointsOnXZGrid(new Rect
+            {
+                xMin = activeBounds.min.x,
+                yMin = activeBounds.min.z,
+                xMax = activeBounds.max.x,
+                yMax = activeBounds.max.z
+            }, activeBounds.min.y).ToList();
+            if (list.Count < dimX * dimZ)
+                return true;
+
+            if (!flag)
+                _voxSetBoundsFn(matrix, bounds3);
+
+            _voxDimsRef(matrix) = new Vector3Int(dimX, dimY, dimZ);
+            TacticalVoxel[] voxels = new TacticalVoxel[expectedLen];
+            _voxVoxelsRef(matrix) = voxels;
+
+            float scaleY = matrix.BlobHeight;
+            Vector3 scale = new Vector3(1f, scaleY, 1f);
+            float maxDist = (float)Mathf.CeilToInt(map.Bounds.size.y / 2.4f) * 2.4f;
+            cast.MaxDistance = maxDist;
+            int layerMask = cast.LayerMask;
+            QueryTriggerInteraction qti = cast.QueryTrigger;
+
+            float bMinX = bounds.min.x;
+            float bMaxX = bounds.max.x;
+            float bMinZ = bounds.min.z;
+            float bMaxZ = bounds.max.z;
+
+            long run = 0;
+            for (int z = 0; z < dimZ; z++)
+            {
+                int zRow = dimX * z;
+                for (int x = 0; x < dimX; x++)
+                {
+                    Vector3 basePt = list[x + zRow];
+                    if (basePt.x < bMinX || basePt.x > bMaxX || basePt.z < bMinZ || basePt.z > bMaxZ)
+                        continue;
+
+                    int colBase = dimY * (x + zRow);
+                    for (int y = 0; y < dimY; y++)
+                    {
+                        Vector3 v = new Vector3(basePt.x, basePt.y + (float)y * scaleY, basePt.z);
+                        if (!bounds.Contains(v))
+                            continue;
+
+                        run++;
+                        if (Physics.RaycastNonAlloc(
+                            new Ray(v + Vector3.up * scaleY, Vector3.down),
+                            _voxHitBuf,
+                            maxDist,
+                            layerMask,
+                            qti) > 0)
+                        {
+                            voxels[colBase + y] = new TacticalVoxel(matrix, new Vector3Int(x, y, z), v, scale);
+                        }
+                    }
+                }
+            }
+            _voxHitBuf[0] = default(RaycastHit);
+            _voxCastsRun += run;
+
+            for (int i = 0; i < voxels.Length; i++)
+            {
+                if (voxels[i] != null)
+                {
+                    _voxFirstVoxelRef(matrix) = voxels[i];
+                    break;
+                }
+            }
+            if (_voxFirstVoxelRef(matrix) == null)
+            {
+                Diag.LogWarning("Cannot find valid positions for tactical voxels. This can be caused by incorrectly calculating of map bounds, no floors or walls in the map (or in wrong layers) or missing physics colliders on floors and walls");
+            }
+            _voxLoadSoundBanksFn(matrix);
+            return false;
+        }
+
+        // =====================================================================
+        // 10) Batch 2: Serializer hot-path de-boxing & verified public delegates
+        //     ReadEnum, BinReadStream primitives, ReadCollection, SerializationMember
+        // =====================================================================
+
+        // --- 10a) SerializationType.ReadEnum
+        internal static readonly MethodInfo SrzReadEnumMethod = AccessTools.Method(
+            typeof(SerializationType),
+            "ReadEnum",
+            new[] { typeof(SerializationType), typeof(object).MakeByRefType(), typeof(SerializationReader) });
+
+        private static readonly ConcurrentDictionary<Type, Dictionary<string, object>> _enumNameCache =
+            new ConcurrentDictionary<Type, Dictionary<string, object>>();
+
+        private static Dictionary<string, object> GetEnumNameMap(Type enumType)
+        {
+            Dictionary<string, object> map;
+            if (_enumNameCache.TryGetValue(enumType, out map))
+                return map;
+
+            string[] names = Enum.GetNames(enumType);
+            Array values = Enum.GetValues(enumType);
+            map = new Dictionary<string, object>(names.Length, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < names.Length; i++)
+            {
+                // Preserve vanilla Array.FindIndex first-match semantics on case-insensitive collisions.
+                if (!map.ContainsKey(names[i]))
+                    map.Add(names[i], values.GetValue(i));
+            }
+            _enumNameCache[enumType] = map;
+            return map;
+        }
+
+        internal static bool HandleReadEnumPrefix(
+            SerializationType srzType,
+            ref object o,
+            SerializationReader reader,
+            ref bool result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2)
+                || srzType == null || srzType.Type == null || !srzType.Type.IsEnum
+                || reader == null || reader.ReadStream == null)
+                return true;
+
+            o = null;
+            ReadStream rs = reader.ReadStream;
+            if (!rs.OpenSection(withIDs: true))
+            {
+                result = false;
+                return false;
+            }
+            rs.ReadKey(SerializationID.EnumNameKey);
+            string name;
+            bool flag = rs.Read(out name);
+            if (flag && name != null)
+            {
+                Dictionary<string, object> map = GetEnumNameMap(srzType.Type);
+                object boxed;
+                if (map.TryGetValue(name, out boxed))
+                    o = boxed;
+            }
+            if (o == null)
+            {
+                rs.ReadKey(SerializationID.EnumValueKey);
+                int iv;
+                flag = rs.Read(out iv);
+                if (flag)
+                    o = iv;
+            }
+            result = flag & rs.CloseSection();
+            _srzEnumHits++;
+            return false;
+        }
+
+        // --- 10b) BinReadStream unboxed primitive fast-paths
+        internal static readonly MethodInfo BinReadBoolMethod = AccessTools.Method(
+            typeof(BinReadStream), nameof(BinReadStream.Read), new[] { typeof(bool).MakeByRefType() });
+
+        internal static readonly MethodInfo BinReadByteMethod = AccessTools.Method(
+            typeof(BinReadStream), nameof(BinReadStream.Read), new[] { typeof(byte).MakeByRefType() });
+
+        internal static readonly MethodInfo BinReadIntMethod = AccessTools.Method(
+            typeof(BinReadStream), nameof(BinReadStream.Read), new[] { typeof(int).MakeByRefType() });
+
+        internal static readonly MethodInfo BinReadFloatMethod = AccessTools.Method(
+            typeof(BinReadStream), nameof(BinReadStream.Read), new[] { typeof(float).MakeByRefType() });
+
+        internal static readonly MethodInfo BinReadLongMethod = AccessTools.Method(
+            typeof(BinReadStream), nameof(BinReadStream.Read), new[] { typeof(long).MakeByRefType() });
+
+        internal static readonly MethodInfo BinReadDoubleMethod = AccessTools.Method(
+            typeof(BinReadStream), nameof(BinReadStream.Read), new[] { typeof(double).MakeByRefType() });
+
+        internal static readonly MethodInfo BinReadEmptyMethod = AccessTools.Method(
+            typeof(BinReadStream), nameof(BinReadStream.ReadEmpty), Type.EmptyTypes);
+
+        private static readonly AccessTools.FieldRef<object, long> _secReadPosRef;
+        private static readonly AccessTools.FieldRef<object, long> _secEndPosRef;
+        private static readonly AccessTools.FieldRef<object, BinStream.ValueType> _secTypeRef;
+        private static readonly bool _binSectionRefsVerified;
+
+        static PerfLoadBoost()
+        {
+            if (_binSectionDataType == null)
+                return;
+            try
+            {
+                AccessTools.FieldRef<object, long> readPos =
+                    AccessTools.FieldRefAccess<long>(_binSectionDataType, "ReadPos");
+                AccessTools.FieldRef<object, long> endPos =
+                    AccessTools.FieldRefAccess<long>(_binSectionDataType, "EndPos");
+                AccessTools.FieldRef<object, BinStream.ValueType> valType =
+                    AccessTools.FieldRefAccess<BinStream.ValueType>(_binSectionDataType, "_type");
+                if (readPos != null && endPos != null && valType != null)
+                {
+                    // Runtime-verify private SectionData FieldRefs once at startup so any Mono access issue disables patches in Prepare().
+                    object probe = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(_binSectionDataType);
+                    readPos(probe) = 0L;
+                    long rp = readPos(probe);
+                    long ep = endPos(probe);
+                    BinStream.ValueType vt = valType(probe);
+                    if (rp == 0L && ep == 0L && vt == default(BinStream.ValueType))
+                    {
+                        _secReadPosRef = readPos;
+                        _secEndPosRef = endPos;
+                        _secTypeRef = valType;
+                        _binSectionRefsVerified = true;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                _binSectionRefsVerified = false;
+            }
+        }
+
+        internal static bool BinReadFastReady =>
+            _binReadReaderRef != null
+            && _binSectionDataType != null
+            && _binSectionRefsVerified;
+
+        private static bool TryPrepareBinFastRead(
+            BinReadStream binRead,
+            byte expectedTag,
+            int valSize,
+            out BinaryReader br,
+            out ReadStream.Section sec,
+            out long pos)
+        {
+            br = null;
+            sec = null;
+            pos = -1L;
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || binRead == null)
+                return false;
+            sec = binRead.CurrentSection;
+            if (sec == null || sec.GetType() != _binSectionDataType)
+                return false;
+            pos = _secReadPosRef(sec);
+            long endPos = _secEndPosRef(sec);
+            if (pos < 0L || pos + 1L + valSize > endPos)
+                return false;
+            br = _binReadReaderRef(binRead);
+            if (br == null)
+                return false;
+            try
+            {
+                Stream s = br.BaseStream;
+                if (s == null || pos + 1L + valSize > s.Length)
+                    return false;
+                s.Position = pos;
+                if (br.ReadByte() != expectedTag)
+                    return false;
+                return true;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        }
+
+        internal static bool HandleBinReadBoolPrefix(BinReadStream binRead, ref bool value, ref bool result)
+        {
+            BinaryReader br;
+            ReadStream.Section sec;
+            long pos;
+            if (!TryPrepareBinFastRead(binRead, (byte)BinStream.ValueType.Bool, 1, out br, out sec, out pos))
+                return true;
+            try
+            {
+                value = br.ReadByte() != 0;
+            }
+            catch (IOException)
+            {
+                value = false;
+                result = false;
+                return false;
+            }
+            if (_secTypeRef(sec) != BinStream.ValueType.Object)
+                _secReadPosRef(sec) = pos + 2L;
+            result = true;
+            _srzBinHits++;
+            return false;
+        }
+
+        internal static bool HandleBinReadBytePrefix(BinReadStream binRead, ref byte value, ref bool result)
+        {
+            BinaryReader br;
+            ReadStream.Section sec;
+            long pos;
+            if (!TryPrepareBinFastRead(binRead, (byte)BinStream.ValueType.Byte, 1, out br, out sec, out pos))
+                return true;
+            try
+            {
+                value = br.ReadByte();
+            }
+            catch (IOException)
+            {
+                value = 0;
+                result = false;
+                return false;
+            }
+            if (_secTypeRef(sec) != BinStream.ValueType.Object)
+                _secReadPosRef(sec) = pos + 2L;
+            result = true;
+            _srzBinHits++;
+            return false;
+        }
+
+        internal static bool HandleBinReadIntPrefix(BinReadStream binRead, ref int value, ref bool result)
+        {
+            BinaryReader br;
+            ReadStream.Section sec;
+            long pos;
+            if (!TryPrepareBinFastRead(binRead, (byte)BinStream.ValueType.Int, 4, out br, out sec, out pos))
+                return true;
+            try
+            {
+                value = br.ReadInt32();
+            }
+            catch (IOException)
+            {
+                value = 0;
+                result = false;
+                return false;
+            }
+            if (_secTypeRef(sec) != BinStream.ValueType.Object)
+                _secReadPosRef(sec) = pos + 5L;
+            result = true;
+            _srzBinHits++;
+            return false;
+        }
+
+        internal static bool HandleBinReadFloatPrefix(BinReadStream binRead, ref float value, ref bool result)
+        {
+            BinaryReader br;
+            ReadStream.Section sec;
+            long pos;
+            if (!TryPrepareBinFastRead(binRead, (byte)BinStream.ValueType.Float, 4, out br, out sec, out pos))
+                return true;
+            try
+            {
+                value = br.ReadSingle();
+            }
+            catch (IOException)
+            {
+                value = 0f;
+                result = false;
+                return false;
+            }
+            if (_secTypeRef(sec) != BinStream.ValueType.Object)
+                _secReadPosRef(sec) = pos + 5L;
+            result = true;
+            _srzBinHits++;
+            return false;
+        }
+
+        internal static bool HandleBinReadLongPrefix(BinReadStream binRead, ref long value, ref bool result)
+        {
+            BinaryReader br;
+            ReadStream.Section sec;
+            long pos;
+            if (!TryPrepareBinFastRead(binRead, (byte)BinStream.ValueType.Long, 8, out br, out sec, out pos))
+                return true;
+            try
+            {
+                value = br.ReadInt64();
+            }
+            catch (IOException)
+            {
+                value = 0L;
+                result = false;
+                return false;
+            }
+            if (_secTypeRef(sec) != BinStream.ValueType.Object)
+                _secReadPosRef(sec) = pos + 9L;
+            result = true;
+            _srzBinHits++;
+            return false;
+        }
+
+        internal static bool HandleBinReadDoublePrefix(BinReadStream binRead, ref double value, ref bool result)
+        {
+            BinaryReader br;
+            ReadStream.Section sec;
+            long pos;
+            if (!TryPrepareBinFastRead(binRead, (byte)BinStream.ValueType.Double, 8, out br, out sec, out pos))
+                return true;
+            try
+            {
+                value = br.ReadDouble();
+            }
+            catch (IOException)
+            {
+                value = 0.0;
+                result = false;
+                return false;
+            }
+            if (_secTypeRef(sec) != BinStream.ValueType.Object)
+                _secReadPosRef(sec) = pos + 9L;
+            result = true;
+            _srzBinHits++;
+            return false;
+        }
+
+        internal static bool HandleBinReadEmptyPrefix(BinReadStream binRead, ref bool result)
+        {
+            BinaryReader br;
+            ReadStream.Section sec;
+            long pos;
+            // Fast-path ONLY exact Empty tags; any foreign tag, malformed header, or IOException falls back to vanilla.
+            if (!TryPrepareBinFastRead(binRead, (byte)BinStream.ValueType.Empty, 0, out br, out sec, out pos))
+                return true;
+            if (_secTypeRef(sec) != BinStream.ValueType.Object)
+                _secReadPosRef(sec) = pos + 1L;
+            result = true;
+            _srzBinHits++;
+            return false;
+        }
+
+        // --- 10c) SerializationType.ReadCollection compiled Add delegate (public non-struct only)
+        private sealed class CompiledAddMethod
+        {
+            public Action<object, object> Add;
+            public Type ElemType;
+            public bool ElemIsNonNullableStruct;
+        }
+
+        internal static readonly MethodInfo SrzReadCollectionMethod = AccessTools.Method(
+            typeof(SerializationType),
+            "ReadCollection",
+            new[] { typeof(SerializationType), typeof(object).MakeByRefType(), typeof(SerializationReader) });
+
+        private static readonly ConcurrentDictionary<MethodInfo, CompiledAddMethod> _collAddCache =
+            new ConcurrentDictionary<MethodInfo, CompiledAddMethod>();
+
+        internal static bool ReadCollectionReady =>
+            SrzReadCollectionMethod != null && _readTypeAndCreateFn != null;
+
+        private static CompiledAddMethod GetCompiledAddMethod(MethodInfo addMethod)
+        {
+            CompiledAddMethod cached;
+            if (_collAddCache.TryGetValue(addMethod, out cached))
+                return cached;
+
+            CompiledAddMethod entry = new CompiledAddMethod();
+            try
+            {
+                ParameterInfo[] ps = addMethod.GetParameters();
+                if (!addMethod.IsStatic
+                    && addMethod.IsPublic
+                    && addMethod.DeclaringType != null
+                    && !addMethod.DeclaringType.IsValueType
+                    && IsPublicAccessibleType(addMethod.DeclaringType)
+                    && ps.Length == 1
+                    && IsPublicAccessibleType(ps[0].ParameterType))
+                {
+                    Type elemType = ps[0].ParameterType;
+                    ParameterExpression pColl = Expression.Parameter(typeof(object), "c");
+                    ParameterExpression pElem = Expression.Parameter(typeof(object), "e");
+                    Expression call = Expression.Call(
+                        Expression.Convert(pColl, addMethod.DeclaringType),
+                        addMethod,
+                        Expression.Convert(pElem, elemType));
+                    entry.Add = Expression.Lambda<Action<object, object>>(
+                        Expression.Block(typeof(void), call),
+                        pColl,
+                        pElem).Compile();
+                    entry.ElemType = elemType;
+                    entry.ElemIsNonNullableStruct =
+                        elemType.IsValueType && Nullable.GetUnderlyingType(elemType) == null;
+                }
+            }
+            catch (Exception)
+            {
+                entry.Add = null;
+            }
+
+            _collAddCache[addMethod] = entry;
+            return entry;
+        }
+
+        internal static bool HandleReadCollectionPrefix(
+            SerializationType srzType,
+            ref object o,
+            SerializationReader reader,
+            ref bool result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || !ReadCollectionReady
+                || srzType == null || reader == null || reader.ReadStream == null)
+                return true;
+
+            ReadStream rs = reader.ReadStream;
+            if (rs.ReadEmpty())
+            {
+                o = null;
+                result = true;
+                return false;
+            }
+            if (!rs.OpenSection(withIDs: true))
+            {
+                result = false;
+                return false;
+            }
+
+            SerializationType objSrzType;
+            bool flag = _readTypeAndCreateFn(ref o, out objSrzType, reader, srzType.Type);
+            if (flag && o != null)
+            {
+                SerializationType elementType = objSrzType.ElementType;
+                MethodInfo addMethod = objSrzType.CollectionAddMethod;
+                CompiledAddMethod compiled = addMethod != null ? GetCompiledAddMethod(addMethod) : null;
+                Action<object, object> addFn = compiled != null ? compiled.Add : null;
+                object[] fallbackArgs = null;
+
+                rs.ReadKey(SerializationID.CollectionValuesKey);
+                flag = rs.OpenSection(withIDs: false);
+                if (flag)
+                {
+                    while (true)
+                    {
+                        object o2 = null;
+                        if (!elementType.Read(ref o2, reader))
+                            break;
+
+                        if (addFn != null)
+                        {
+                            if (o2 == null)
+                            {
+                                if (compiled.ElemIsNonNullableStruct)
+                                {
+                                    if (fallbackArgs == null) fallbackArgs = new object[1];
+                                    fallbackArgs[0] = null;
+                                    addMethod.Invoke(o, fallbackArgs);
+                                }
+                                else
+                                {
+                                    addFn(o, null);
+                                    _srzCollHits++;
+                                }
+                            }
+                            else if (compiled.ElemType.IsInstanceOfType(o2))
+                            {
+                                addFn(o, o2);
+                                _srzCollHits++;
+                            }
+                            else
+                            {
+                                // Preserve exact vanilla reflection binder behavior (e.g. raw int enum fallback).
+                                if (fallbackArgs == null) fallbackArgs = new object[1];
+                                fallbackArgs[0] = o2;
+                                addMethod.Invoke(o, fallbackArgs);
+                            }
+                        }
+                        else
+                        {
+                            if (fallbackArgs == null) fallbackArgs = new object[1];
+                            fallbackArgs[0] = o2;
+                            addMethod.Invoke(o, fallbackArgs);
+                        }
+                    }
+                    flag &= rs.CloseSection();
+                }
+            }
+
+            result = flag & rs.CloseSection();
+            return false;
+        }
+
+        // --- 10d) SerializationMember.GetValue / SetValue safe compiled delegates
+        //     Strictly verified public non-struct members only (private / struct / IsInitOnly fall back to vanilla).
+        private sealed class CompiledMemberAccess
+        {
+            public Func<object, object> Getter;
+            public bool IsStaticGet;
+            public Type GetOwnerType;
+
+            public Action<object, object> Setter;
+            public bool IsStaticSet;
+            public Type SetOwnerType;
+            public Type SetValueType;
+            public bool SetValueIsNonNullableStruct;
+        }
+
+        internal static readonly MethodInfo SrzMemberGetValueMethod = AccessTools.Method(
+            typeof(SerializationMember),
+            nameof(SerializationMember.GetValue),
+            new[] { typeof(object) });
+
+        internal static readonly MethodInfo SrzMemberSetValueMethod = AccessTools.Method(
+            typeof(SerializationMember),
+            nameof(SerializationMember.SetValue),
+            new[] { typeof(object), typeof(object) });
+
+        private static ConditionalWeakTable<SerializationMember, CompiledMemberAccess> _memberAccessCache =
+            new ConditionalWeakTable<SerializationMember, CompiledMemberAccess>();
+
+        private static readonly ConditionalWeakTable<SerializationMember, CompiledMemberAccess>.CreateValueCallback
+            _compileMemberAccessCb = CompileMemberAccess;
+
+        private static CompiledMemberAccess CompileMemberAccess(SerializationMember member)
+        {
+            var acc = new CompiledMemberAccess();
+            if (member == null)
+                return acc;
+
+            // Getter (verified public non-struct members only)
+            try
+            {
+                FieldInfo fi = member.FieldInfo;
+                PropertyInfo pi = member.PropertyInfo;
+                MethodInfo gm = member.GetValueMethod;
+                ParameterExpression pObj = Expression.Parameter(typeof(object), "o");
+
+                if (fi != null)
+                {
+                    if (fi.IsPublic
+                        && fi.DeclaringType != null
+                        && (fi.IsStatic || !fi.DeclaringType.IsValueType)
+                        && IsPublicAccessibleType(fi.DeclaringType)
+                        && IsPublicAccessibleType(fi.FieldType))
+                    {
+                        acc.IsStaticGet = fi.IsStatic;
+                        acc.GetOwnerType = fi.DeclaringType;
+                        Expression target = fi.IsStatic ? null : Expression.Convert(pObj, fi.DeclaringType);
+                        acc.Getter = Expression.Lambda<Func<object, object>>(
+                            Expression.Convert(Expression.Field(target, fi), typeof(object)),
+                            pObj).Compile();
+                    }
+                }
+                else if (pi != null)
+                {
+                    MethodInfo propGet = pi.GetGetMethod(nonPublic: false);
+                    if (propGet != null
+                        && propGet.IsPublic
+                        && propGet.DeclaringType != null
+                        && (propGet.IsStatic || !propGet.DeclaringType.IsValueType)
+                        && propGet.GetParameters().Length == 0
+                        && IsPublicAccessibleType(propGet.DeclaringType)
+                        && IsPublicAccessibleType(propGet.ReturnType))
+                    {
+                        acc.IsStaticGet = propGet.IsStatic;
+                        acc.GetOwnerType = propGet.DeclaringType;
+                        Expression target = propGet.IsStatic ? null : Expression.Convert(pObj, propGet.DeclaringType);
+                        acc.Getter = Expression.Lambda<Func<object, object>>(
+                            Expression.Convert(Expression.Call(target, propGet), typeof(object)),
+                            pObj).Compile();
+                    }
+                }
+                else if (gm != null && gm.IsPublic && IsPublicAccessibleType(gm.DeclaringType) && IsPublicAccessibleType(gm.ReturnType))
+                {
+                    ParameterInfo[] ps = gm.GetParameters();
+                    if (gm.IsStatic
+                        && ps.Length == 1
+                        && !ps[0].ParameterType.IsValueType
+                        && IsPublicAccessibleType(ps[0].ParameterType))
+                    {
+                        acc.IsStaticGet = false;
+                        acc.GetOwnerType = ps[0].ParameterType;
+                        acc.Getter = Expression.Lambda<Func<object, object>>(
+                            Expression.Convert(Expression.Call(gm, Expression.Convert(pObj, ps[0].ParameterType)), typeof(object)),
+                            pObj).Compile();
+                    }
+                    else if (!gm.IsStatic
+                        && ps.Length == 0
+                        && gm.DeclaringType != null
+                        && !gm.DeclaringType.IsValueType)
+                    {
+                        acc.IsStaticGet = false;
+                        acc.GetOwnerType = gm.DeclaringType;
+                        acc.Getter = Expression.Lambda<Func<object, object>>(
+                            Expression.Convert(Expression.Call(Expression.Convert(pObj, gm.DeclaringType), gm), typeof(object)),
+                            pObj).Compile();
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                acc.Getter = null;
+            }
+
+            // Setter (verified public non-struct, non-initonly members only)
+            try
+            {
+                FieldInfo fi = member.FieldInfo;
+                PropertyInfo pi = member.PropertyInfo;
+                MethodInfo sm = member.SetValueMethod;
+                ParameterExpression pObj = Expression.Parameter(typeof(object), "o");
+                ParameterExpression pVal = Expression.Parameter(typeof(object), "v");
+
+                if (fi != null)
+                {
+                    if (fi.IsPublic
+                        && !fi.IsInitOnly
+                        && !fi.IsLiteral
+                        && fi.DeclaringType != null
+                        && (fi.IsStatic || !fi.DeclaringType.IsValueType)
+                        && IsPublicAccessibleType(fi.DeclaringType)
+                        && IsPublicAccessibleType(fi.FieldType))
+                    {
+                        Type vt = fi.FieldType;
+                        Expression target = fi.IsStatic ? null : Expression.Convert(pObj, fi.DeclaringType);
+                        Expression assign = Expression.Assign(Expression.Field(target, fi), Expression.Convert(pVal, vt));
+                        acc.Setter = Expression.Lambda<Action<object, object>>(
+                            Expression.Block(typeof(void), assign), pObj, pVal).Compile();
+                        acc.IsStaticSet = fi.IsStatic;
+                        acc.SetOwnerType = fi.DeclaringType;
+                        acc.SetValueType = vt;
+                    }
+                }
+                else if (pi != null)
+                {
+                    MethodInfo propSet = pi.GetSetMethod(nonPublic: false);
+                    if (propSet != null
+                        && propSet.IsPublic
+                        && propSet.DeclaringType != null
+                        && (propSet.IsStatic || !propSet.DeclaringType.IsValueType)
+                        && IsPublicAccessibleType(propSet.DeclaringType))
+                    {
+                        ParameterInfo[] ps = propSet.GetParameters();
+                        if (ps.Length == 1 && IsPublicAccessibleType(ps[0].ParameterType))
+                        {
+                            Type vt = ps[0].ParameterType;
+                            Expression target = propSet.IsStatic ? null : Expression.Convert(pObj, propSet.DeclaringType);
+                            Expression call = Expression.Call(target, propSet, Expression.Convert(pVal, vt));
+                            acc.Setter = Expression.Lambda<Action<object, object>>(
+                                Expression.Block(typeof(void), call), pObj, pVal).Compile();
+                            acc.IsStaticSet = propSet.IsStatic;
+                            acc.SetOwnerType = propSet.DeclaringType;
+                            acc.SetValueType = vt;
+                        }
+                    }
+                }
+                else if (sm != null && sm.IsPublic && IsPublicAccessibleType(sm.DeclaringType))
+                {
+                    ParameterInfo[] ps = sm.GetParameters();
+                    if (sm.IsStatic
+                        && ps.Length == 2
+                        && !ps[0].ParameterType.IsValueType
+                        && IsPublicAccessibleType(ps[0].ParameterType)
+                        && IsPublicAccessibleType(ps[1].ParameterType))
+                    {
+                        Type vt = ps[1].ParameterType;
+                        Expression call = Expression.Call(
+                            sm,
+                            Expression.Convert(pObj, ps[0].ParameterType),
+                            Expression.Convert(pVal, vt));
+                        acc.Setter = Expression.Lambda<Action<object, object>>(
+                            Expression.Block(typeof(void), call), pObj, pVal).Compile();
+                        acc.IsStaticSet = false;
+                        acc.SetOwnerType = ps[0].ParameterType;
+                        acc.SetValueType = vt;
+                    }
+                    else if (!sm.IsStatic
+                        && ps.Length == 1
+                        && sm.DeclaringType != null
+                        && !sm.DeclaringType.IsValueType
+                        && IsPublicAccessibleType(ps[0].ParameterType))
+                    {
+                        Type vt = ps[0].ParameterType;
+                        Expression call = Expression.Call(
+                            Expression.Convert(pObj, sm.DeclaringType),
+                            sm,
+                            Expression.Convert(pVal, vt));
+                        acc.Setter = Expression.Lambda<Action<object, object>>(
+                            Expression.Block(typeof(void), call), pObj, pVal).Compile();
+                        acc.IsStaticSet = false;
+                        acc.SetOwnerType = sm.DeclaringType;
+                        acc.SetValueType = vt;
+                    }
+                }
+
+                if (acc.Setter != null && acc.SetValueType != null)
+                {
+                    acc.SetValueIsNonNullableStruct =
+                        acc.SetValueType.IsValueType && Nullable.GetUnderlyingType(acc.SetValueType) == null;
+                }
+            }
+            catch (Exception)
+            {
+                acc.Setter = null;
+            }
+
+            return acc;
+        }
+
+        internal static bool HandleMemberGetValuePrefix(SerializationMember member, object o, ref object result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || member == null)
+                return true;
+
+            CompiledMemberAccess acc = _memberAccessCache.GetValue(member, _compileMemberAccessCb);
+            if (acc.Getter == null)
+                return true;
+            if (!acc.IsStaticGet && (o == null || (acc.GetOwnerType != null && !acc.GetOwnerType.IsInstanceOfType(o))))
+                return true;
+
+            result = acc.Getter(o);
+            _srzMemHits++;
+            return false;
+        }
+
+        internal static bool HandleMemberSetValuePrefix(SerializationMember member, object o, object val)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || member == null || member.SerializationType == null)
+                return true;
+
+            CompiledMemberAccess acc = _memberAccessCache.GetValue(member, _compileMemberAccessCb);
+            if (acc.Setter == null)
+                return true;
+            if (!acc.IsStaticSet && (o == null || (acc.SetOwnerType != null && !acc.SetOwnerType.IsInstanceOfType(o))))
+                return true;
+
+            if (val == null)
+            {
+                if (acc.SetValueIsNonNullableStruct)
+                    return true;
+            }
+            else if (!acc.SetValueType.IsInstanceOfType(val))
+            {
+                // Preserve exact vanilla reflection binder behavior (e.g. raw int enum fallback).
+                return true;
+            }
+
+            // Preserve exact vanilla diagnostic check on original val before mutating.
+            Type stType = member.SerializationType.Type;
+            if (val != null
+                && !stType.IsInstanceOfType(val)
+                && !stType.IsClass
+                && !stType.IsInterface
+                && (!(val is int) || !stType.IsEnum))
+            {
+                Debug.LogError($"SerializationMember.SetValue() error: {o}.{member.MemberInfo.Name} = {val}");
+            }
+
+            acc.Setter(o, val);
+            _srzMemHits++;
+            return false;
+        }
+
+        // =====================================================================
+        // 11) Batch 2: Low-risk surgical loading/cleanup wins
+        //     a) CommonDecorationsActivator.OnLevelStateChanged EXIT skip
+        //     b) MistRendererSystem.HeightMapData cache & Texture2D leak fix
+        // =====================================================================
+
+        internal static readonly MethodInfo CommonDecOnLevelStateChangedMethod = AccessTools.Method(
+            typeof(CommonDecorationsActivator),
+            nameof(CommonDecorationsActivator.OnLevelStateChanged),
+            new[] { typeof(Level), typeof(Level.State), typeof(Level.State) });
+
+        internal static bool HandleCommonDecStateChangedPrefix(Level.State prevState, Level.State newState)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2))
+                return true;
+            if (newState == Level.State.Loaded && prevState != Level.State.Loading)
+            {
+                _decExitSkips++;
+                return false;
+            }
+            return true;
+        }
+
+        internal static readonly MethodInfo MistHeightMapDataGetterMethod = AccessTools.PropertyGetter(
+            typeof(MistRendererSystem),
+            nameof(MistRendererSystem.HeightMapData));
+
+        private static readonly AccessTools.FieldRef<MistRendererSystem, Color[]> _mistHeightMapDataRef =
+            CreateFieldRef<MistRendererSystem, Color[]>("_heightMapData");
+
+        private static Texture2D _cachedHeightMapTex;
+        private static Color[] _cachedHeightMapPixels;
+
+        internal static bool MistHeightMapReady =>
+            MistHeightMapDataGetterMethod != null && _mistHeightMapDataRef != null;
+
+        internal static bool HandleMistHeightMapDataPrefix(MistRendererSystem mist, ref Color[] result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2) || !MistHeightMapReady || mist == null)
+                return true;
+
+            Color[] existing = _mistHeightMapDataRef(mist);
+            if (existing != null)
+            {
+                result = existing;
+                return false;
+            }
+
+            if (mist.Def == null || mist.Def.HeightMap == null)
+                return true;
+
+            Texture2D heightMap = mist.Def.HeightMap;
+            if (_cachedHeightMapPixels != null && _cachedHeightMapTex != null && ReferenceEquals(_cachedHeightMapTex, heightMap))
+            {
+                _mistHeightMapDataRef(mist) = _cachedHeightMapPixels;
+                result = _cachedHeightMapPixels;
+                _hmapHits++;
+                return false;
+            }
+
+            RenderTexture temporary = RenderTexture.GetTemporary(heightMap.width, heightMap.height, 0);
+            RenderTexture active = RenderTexture.active;
+            Texture2D texture2D = null;
+            try
+            {
+                Graphics.Blit(heightMap, temporary);
+                texture2D = new Texture2D(heightMap.width, heightMap.height, TextureFormat.ARGB32, mipChain: false)
+                {
+                    filterMode = FilterMode.Point
+                };
+                RenderTexture.active = temporary;
+                texture2D.ReadPixels(new Rect(0f, 0f, heightMap.width, heightMap.height), 0, 0, recalculateMipMaps: false);
+                texture2D.Apply();
+                Color[] pixels = texture2D.GetPixels();
+
+                _cachedHeightMapTex = heightMap;
+                _cachedHeightMapPixels = pixels;
+                _mistHeightMapDataRef(mist) = pixels;
+                result = pixels;
+                _hmapMisses++;
+                return false;
+            }
+            finally
+            {
+                RenderTexture.active = active;
+                RenderTexture.ReleaseTemporary(temporary);
+                if (texture2D != null)
+                    UnityEngine.Object.Destroy(texture2D);
+            }
+        }
+
+        // =====================================================================
         // Reset & Stats
         // =====================================================================
         internal static void OnSceneChange()
         {
             if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost))
             {
-                Reset();
-                return;
+                ReleaseRetainedGeoLoader();
+                _suppressGeoRetain = false;
+                _verifiedStockValidator = null;
+            }
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost2))
+            {
+                ClearLoadBoost2Persistent();
             }
 
-            // Keep _retainedGeoLoader and _suppressGeoRetain alive across direct Geo -> Tac -> Geo transitions;
-            // they are released on Reset(), Menu/Summary transition, or after GeoLevelController.OnLevelLoaded reuses them.
+            // Keep _retainedGeoLoader/_suppressGeoRetain (BitLoadBoost) and _cachedHeightMapPixels (BitLoadBoost2)
+            // alive across direct Geo -> Tac -> Geo transitions while their respective bits remain enabled.
             ResetTransient();
         }
 
@@ -1587,7 +3234,20 @@ namespace Renderforge
             ReleaseRetainedGeoLoader();
             _suppressGeoRetain = false;
             _verifiedStockValidator = null;
+            ClearLoadBoost2Persistent();
             ResetTransient();
+        }
+
+        private static void ClearLoadBoost2Persistent()
+        {
+            _cachedHeightMapTex = null;
+            _cachedHeightMapPixels = null;
+            _isSerializableCache.Clear();
+            _isLeafNoRefCache.Clear();
+            _assetTypeCache.Clear();
+            _enumNameCache.Clear();
+            _collAddCache.Clear();
+            _memberAccessCache = new ConditionalWeakTable<SerializationMember, CompiledMemberAccess>();
         }
 
         private static void ResetTransient()
@@ -1607,7 +3267,13 @@ namespace Renderforge
               .Append(" bgPri=").Append(_bgPriorityBoosts)
               .Append(" gzLru=").Append(_gzipHits).Append('/').Append(_gzipMisses)
               .Append(" bArr=").Append(_byteArrWrites).Append('w').Append('/').Append(_byteArrReads).Append('r').Append('(').Append(_byteArrBytes >> 10).Append("KB)")
-              .Append(" defIdx=").Append(_defAllHits).Append('/').Append(_defRuntimeHits);
+              .Append(" defIdx=").Append(_defAllHits).Append('/').Append(_defRuntimeHits)
+              .Append(" assetWalk=").Append(_assetWalkRoots).Append('/').Append(_assetWalkPruned)
+              .Append(" geoNav=").Append(_geoNavSites).Append('/').Append(_geoNavEdges)
+              .Append(" vox=").Append(_voxCastsRun)
+              .Append(" srz=").Append(_srzEnumHits).Append('/').Append(_srzBinHits).Append('/').Append(_srzCollHits).Append('/').Append(_srzMemHits)
+              .Append(" decExit=").Append(_decExitSkips)
+              .Append(" hmap=").Append(_hmapHits).Append('/').Append(_hmapMisses);
         }
 
         // =====================================================================
@@ -2054,6 +3720,202 @@ namespace Renderforge
         static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
         {
             return PerfLoadBoost.TranspileGetAllDefsCalls(instructions);
+        }
+    }
+
+    // =========================================================================
+    // Harmony Patches — Batch 2 (gated on PerfFixes.BitLoadBoost2)
+    // =========================================================================
+
+    [HarmonyPatch]
+    internal static class AssetsManager_GetAssetReferencesFromObject_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.AssetWalkReady;
+        static MethodBase TargetMethod() => PerfLoadBoost.AssetRefs4ArgMethod;
+
+        static bool Prefix(object __0, object __1, HashSet<object> __2, Type[] __3)
+        {
+            return PerfLoadBoost.HandleGetAssetReferencesPrefix(__0, __1, __2, __3);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class GeoLandNavigationData_Ctor_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.GeoNavReady;
+        static MethodBase TargetMethod() => PerfLoadBoost.GeoLandNavCtor;
+
+        static bool Prefix(GeoLandNavigationData __instance, GeoSitesMapper sitesMapper, IList<GeoSite> sites)
+        {
+            return PerfLoadBoost.HandleGeoLandNavCtorPrefix(__instance, sitesMapper, sites);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class TacticalVoxelMatrix_GenerateVoxelMatrix_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.VoxelGenReady;
+        static MethodBase TargetMethod() => PerfLoadBoost.VoxelGenerateMethod;
+
+        static bool Prefix(TacticalVoxelMatrix __instance, Bounds bounds)
+        {
+            return PerfLoadBoost.HandleGenerateVoxelMatrixPrefix(__instance, bounds);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class SerializationType_ReadEnum_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.SrzReadEnumMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.SrzReadEnumMethod;
+
+        static bool Prefix(SerializationType __0, ref object __1, SerializationReader __2, ref bool __result)
+        {
+            return PerfLoadBoost.HandleReadEnumPrefix(__0, ref __1, __2, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class BinReadStream_ReadBool_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.BinReadFastReady && PerfLoadBoost.BinReadBoolMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.BinReadBoolMethod;
+
+        static bool Prefix(BinReadStream __instance, ref bool __0, ref bool __result)
+        {
+            return PerfLoadBoost.HandleBinReadBoolPrefix(__instance, ref __0, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class BinReadStream_ReadByte_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.BinReadFastReady && PerfLoadBoost.BinReadByteMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.BinReadByteMethod;
+
+        static bool Prefix(BinReadStream __instance, ref byte __0, ref bool __result)
+        {
+            return PerfLoadBoost.HandleBinReadBytePrefix(__instance, ref __0, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class BinReadStream_ReadInt_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.BinReadFastReady && PerfLoadBoost.BinReadIntMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.BinReadIntMethod;
+
+        static bool Prefix(BinReadStream __instance, ref int __0, ref bool __result)
+        {
+            return PerfLoadBoost.HandleBinReadIntPrefix(__instance, ref __0, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class BinReadStream_ReadFloat_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.BinReadFastReady && PerfLoadBoost.BinReadFloatMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.BinReadFloatMethod;
+
+        static bool Prefix(BinReadStream __instance, ref float __0, ref bool __result)
+        {
+            return PerfLoadBoost.HandleBinReadFloatPrefix(__instance, ref __0, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class BinReadStream_ReadLong_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.BinReadFastReady && PerfLoadBoost.BinReadLongMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.BinReadLongMethod;
+
+        static bool Prefix(BinReadStream __instance, ref long __0, ref bool __result)
+        {
+            return PerfLoadBoost.HandleBinReadLongPrefix(__instance, ref __0, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class BinReadStream_ReadDouble_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.BinReadFastReady && PerfLoadBoost.BinReadDoubleMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.BinReadDoubleMethod;
+
+        static bool Prefix(BinReadStream __instance, ref double __0, ref bool __result)
+        {
+            return PerfLoadBoost.HandleBinReadDoublePrefix(__instance, ref __0, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class BinReadStream_ReadEmpty_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.BinReadFastReady && PerfLoadBoost.BinReadEmptyMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.BinReadEmptyMethod;
+
+        static bool Prefix(BinReadStream __instance, ref bool __result)
+        {
+            return PerfLoadBoost.HandleBinReadEmptyPrefix(__instance, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class SerializationType_ReadCollection_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.ReadCollectionReady;
+        static MethodBase TargetMethod() => PerfLoadBoost.SrzReadCollectionMethod;
+
+        static bool Prefix(SerializationType __0, ref object __1, SerializationReader __2, ref bool __result)
+        {
+            return PerfLoadBoost.HandleReadCollectionPrefix(__0, ref __1, __2, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class SerializationMember_GetValue_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.SrzMemberGetValueMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.SrzMemberGetValueMethod;
+
+        static bool Prefix(SerializationMember __instance, object o, ref object __result)
+        {
+            return PerfLoadBoost.HandleMemberGetValuePrefix(__instance, o, ref __result);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class SerializationMember_SetValue_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.SrzMemberSetValueMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.SrzMemberSetValueMethod;
+
+        static bool Prefix(SerializationMember __instance, object o, object val)
+        {
+            return PerfLoadBoost.HandleMemberSetValuePrefix(__instance, o, val);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class CommonDecorationsActivator_OnLevelStateChanged_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.CommonDecOnLevelStateChangedMethod != null;
+        static MethodBase TargetMethod() => PerfLoadBoost.CommonDecOnLevelStateChangedMethod;
+
+        static bool Prefix(Level.State prevState, Level.State newState)
+        {
+            return PerfLoadBoost.HandleCommonDecStateChangedPrefix(prevState, newState);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class MistRendererSystem_HeightMapData_Patch
+    {
+        static bool Prepare() => PerfLoadBoost.MistHeightMapReady;
+        static MethodBase TargetMethod() => PerfLoadBoost.MistHeightMapDataGetterMethod;
+
+        static bool Prefix(MistRendererSystem __instance, ref Color[] __result)
+        {
+            return PerfLoadBoost.HandleMistHeightMapDataPrefix(__instance, ref __result);
         }
     }
 }

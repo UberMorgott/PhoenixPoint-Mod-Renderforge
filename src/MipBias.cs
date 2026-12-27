@@ -188,11 +188,15 @@ namespace Renderforge
                     liveIdsScratch.Clear();
                     deadIdsScratch.Clear();
                 }
+                sweepSw.Stop();
                 log?.LogInfo("MipBias: bias=" + bias.ToString("F3") + " applied to " + n + " textures (ui=" + CurrentUiBias.ToString("F3") + " on " + nUi + " sprite textures, new " + added + ", promoted " + promoted + ", unchanged " + kept + ", skipped " + skipped + ", pruned " + pruned + (full ? ", full" : "") + ") in " + sweepSw.ElapsedMilliseconds + " ms");
             }
             catch (Exception ex) { log?.LogError("MipBias sweep threw: " + ex.Message); }
             finally
             {
+                if (sweepSw.IsRunning) sweepSw.Stop();
+                if (Diagnostics.SpikeThresholdMs > 0f)
+                    Diagnostics.RecordMipSweep((float)(sweepSw.ElapsedTicks * 1000.0 / Stopwatch.Frequency));
                 uiTexScratch.Clear();
                 liveIdsScratch.Clear();
                 deadIdsScratch.Clear();

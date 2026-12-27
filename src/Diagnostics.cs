@@ -3,7 +3,7 @@ namespace Renderforge
     /// <summary>Runtime-only development levers. They deliberately are not ModConfig fields: every game
     /// launch starts from the single production-tested path, while PPCLI can still change them temporarily
     /// during controlled diagnostics.</summary>
-    internal static class Diagnostics
+    public static class Diagnostics
     {
         internal static DebugView View { get; set; }
         internal static bool MvJittered { get; set; }
@@ -39,6 +39,124 @@ namespace Renderforge
         internal static int JitterReportDelay { get; set; }
         /// <summary>Per-fix bitmask for surgical A/B attribution of PerfFixes (default = PerfFixes.DefaultMask).</summary>
         internal static int PerfMask { get; set; }
+        /// <summary>Frame-spike telemetry threshold in ms (0 = off in normal play). Set via PPCLI/reflection for live spike attribution.</summary>
+        public static float SpikeThresholdMs { get; set; }
+
+        private static int _spikeLastGc0, _spikeLastGc1, _spikeLastGc2;
+        private static int _spikeLastFrame = -1;
+        private static int _mipSweepFrame = -1;
+        private static float _mipSweepTotalMs;
+        private static int _mipSweepCount;
+        private static int _decalReplaceFrame = -1;
+        private static float _decalReplaceTotalMs;
+        private static float _decalReplaceMaxMs;
+        private static int _decalReplaceCount;
+        private static int _decalWarmupHits;
+        private static string _decalSlowestCam;
+
+        internal static void RecordMipSweep(float ms)
+        {
+            int frame = UnityEngine.Time.frameCount;
+            if (_mipSweepFrame != frame)
+            {
+                _mipSweepFrame = frame;
+                _mipSweepTotalMs = 0f;
+                _mipSweepCount = 0;
+            }
+            _mipSweepTotalMs += ms;
+            _mipSweepCount++;
+        }
+
+        internal static void RecordDecalReplace(float ms, bool wasWarmup, string camName = null)
+        {
+            int frame = UnityEngine.Time.frameCount;
+            if (_decalReplaceFrame != frame)
+            {
+                _decalReplaceFrame = frame;
+                _decalReplaceTotalMs = 0f;
+                _decalReplaceMaxMs = 0f;
+                _decalReplaceCount = 0;
+                _decalWarmupHits = 0;
+                _decalSlowestCam = null;
+            }
+            _decalReplaceTotalMs += ms;
+            _decalReplaceCount++;
+            if (wasWarmup) _decalWarmupHits++;
+            if (ms >= _decalReplaceMaxMs)
+            {
+                _decalReplaceMaxMs = ms;
+                _decalSlowestCam = camName;
+            }
+        }
+
+        private static void ClearSpikeEvents()
+        {
+            _mipSweepFrame = -1;
+            _mipSweepTotalMs = 0f;
+            _mipSweepCount = 0;
+            _decalReplaceFrame = -1;
+            _decalReplaceTotalMs = 0f;
+            _decalReplaceMaxMs = 0f;
+            _decalReplaceCount = 0;
+            _decalWarmupHits = 0;
+            _decalSlowestCam = null;
+        }
+
+        internal static void CheckSpike(float dt)
+        {
+            int frame = UnityEngine.Time.frameCount;
+            int g0 = System.GC.CollectionCount(0);
+            int g1 = System.GC.CollectionCount(1);
+            int g2 = System.GC.CollectionCount(2);
+            if (_spikeLastFrame < 0)
+            {
+                _spikeLastGc0 = g0;
+                _spikeLastGc1 = g1;
+                _spikeLastGc2 = g2;
+                _spikeLastFrame = frame;
+                return;
+            }
+            float dtMs = dt * 1000f;
+            if (dtMs >= SpikeThresholdMs)
+            {
+                int d0 = g0 - _spikeLastGc0;
+                int d1 = g1 - _spikeLastGc1;
+                int d2 = g2 - _spikeLastGc2;
+                bool hasMip = _mipSweepFrame == frame || _mipSweepFrame == frame - 1;
+                float mipMs = hasMip ? _mipSweepTotalMs : 0f;
+                int mipN = hasMip ? _mipSweepCount : 0;
+                bool hasDec = _decalReplaceFrame == frame || _decalReplaceFrame == frame - 1;
+                float decTotalMs = hasDec ? _decalReplaceTotalMs : 0f;
+                float decMaxMs = hasDec ? _decalReplaceMaxMs : 0f;
+                int decN = hasDec ? _decalReplaceCount : 0;
+                int warmN = hasDec ? _decalWarmupHits : 0;
+                string decCam = hasDec && !string.IsNullOrEmpty(_decalSlowestCam) ? _decalSlowestCam : "-";
+                UnityEngine.Camera main = UnityEngine.Camera.main;
+                string dtm = main ? main.depthTextureMode.ToString() : "none";
+                var ci = System.Globalization.CultureInfo.InvariantCulture;
+                RenderforgeMod.Instance?.Logger.LogInfo(
+                    "[Spike] frame=" + frame
+                    + " dt=" + dtMs.ToString("F2", ci) + "ms"
+                    + " gc=" + d0 + "/" + d1 + "/" + d2
+                    + " mipSw=" + mipMs.ToString("F2", ci) + "ms(n=" + mipN + ")"
+                    + " decRep=" + decTotalMs.ToString("F2", ci) + "ms(max=" + decMaxMs.ToString("F2", ci)
+                    + ",n=" + decN + ",warm=" + warmN + ",cam=" + decCam + ")"
+                    + " dtm=" + dtm);
+            }
+            _spikeLastGc0 = g0;
+            _spikeLastGc1 = g1;
+            _spikeLastGc2 = g2;
+            _spikeLastFrame = frame;
+        }
+
+        /// <summary>PPCLI setter: {"op":"invoke","type":"Renderforge.Diagnostics","assembly":"Renderforge","member":"SetSpikeThreshold","args":[30.0]}.</summary>
+        public static string SetSpikeThreshold(float ms)
+        {
+            SpikeThresholdMs = ms > 0f ? ms : 0f;
+            _spikeLastFrame = -1;
+            ClearSpikeEvents();
+            return "spikeThresholdMs=" + SpikeThresholdMs.ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+        }
 
         // Frame-time sampler (PPCLI FrameStats): the driver's Update records Time.unscaledDeltaTime while Sampling.
         internal static bool Sampling;
@@ -95,6 +213,9 @@ namespace Renderforge
             JitterConstY = 0f;
             ForceReset = false;
             PerfMask = PerfFixes.DefaultMask;
+            SpikeThresholdMs = 0f;
+            _spikeLastFrame = -1;
+            ClearSpikeEvents();
         }
     }
 }

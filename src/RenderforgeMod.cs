@@ -44,11 +44,9 @@ namespace Renderforge
             PostOnly = false;
             NormalizeConfig(Cfg);
             Diagnostics.Reset();
-            PerfFixes.Enabled = Cfg.PerformanceFixes;
+            PerfFixes.Enabled = false;
             PerfFixes.Mask = Diagnostics.PerfMask;
-            PerfFixes.Reset();
             SceneManager.sceneUnloaded -= OnSceneUnloaded;
-            SceneManager.sceneUnloaded += OnSceneUnloaded;
             RendererSwitch.SelfTest();   // [Conditional("DEBUG")]: compiled out of Release
             DlssConfig.LoadStrings(s => Logger.LogInfo("Renderforge " + s));
             ApplyFrameRate();
@@ -105,6 +103,10 @@ namespace Renderforge
                 if (Available) DlssDriver.Create().Resume();   // a re-enable in a running level: lift a leftover suspension
                 ((Harmony)HarmonyInstance).PatchAll(typeof(RenderforgeMod).Assembly);
                 patched = true;
+                SceneManager.sceneUnloaded -= OnSceneUnloaded;
+                SceneManager.sceneUnloaded += OnSceneUnloaded;
+                PerfFixes.Enabled = Cfg.PerformanceFixes;
+                PerfFixes.Reset();
                 if (Cfg.CrispFonts) Logger.LogInfo("crisp fonts was removed in 1.5.0; the setting is ignored");
                 PixelPerfectUi.Apply(Cfg.PixelPerfectUi);
                 if (RendererSwitch.Wants12(Cfg) && !Availability.IsD3D12) RendererSwitch.ArmStartupRestart();
@@ -115,6 +117,9 @@ namespace Renderforge
             {
                 if (!patched)
                 {
+                    SceneManager.sceneUnloaded -= OnSceneUnloaded;
+                    PerfFixes.Enabled = false;
+                    PerfFixes.Reset();
                     try { var h = (Harmony)HarmonyInstance; h?.UnpatchAll(h.Id); }
                     catch (Exception) { }
                 }
@@ -330,8 +335,9 @@ namespace Renderforge
         {
             NormalizeConfig(Cfg);
             Logger.LogInfo("DLSS mode = " + Cfg.Mode + " view = " + Diagnostics.View + " upscaler = " + Cfg.Upscaler);
-            bool perfChanged = PerfFixes.Enabled != Cfg.PerformanceFixes;
-            PerfFixes.Enabled = Cfg.PerformanceFixes;
+            bool wantPerf = patched && Cfg.PerformanceFixes;
+            bool perfChanged = PerfFixes.Enabled != wantPerf;
+            PerfFixes.Enabled = wantPerf;
             if (perfChanged) PerfFixes.Reset();
             PixelPerfectUi.Apply(Cfg.PixelPerfectUi);
             ApplyFrameRate();
@@ -775,7 +781,7 @@ namespace Renderforge
         {
             var m = Instance;
             if (m != null) m.Cfg.PerformanceFixes = on;
-            PerfFixes.Enabled = on;
+            PerfFixes.Enabled = on && (m == null || m.patched);
             PerfFixes.Reset();
             return PerfFixes.GetStats();
         }

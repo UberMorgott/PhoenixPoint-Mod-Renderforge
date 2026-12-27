@@ -22,6 +22,9 @@ namespace Renderforge
         internal const int BitGpuBoost = 1 << 15;
         internal const int BitLoadBoost = 1 << 16;
         internal const int BitAiBoost = 1 << 17;
+        internal const int BitAiTurbo = 1 << 18;
+        internal const int BitLoadBoost2 = 1 << 19;
+        internal const int BitSceneBoost = 1 << 20;
 
         // #11 off by default until GPU mist convergence is verified (protects IsInMist, saves, MP2 MistSync).
         internal const int DefaultMask = ~BitMistPaused;

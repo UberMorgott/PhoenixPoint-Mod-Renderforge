@@ -27,11 +27,16 @@ namespace Renderforge
         private static AnisotropicFiltering baseAniso;
         private static float baseLodBias;
         private static ShadowResolution baseShadowRes;
+        private static int baseShadowCascades;
         private static bool loggedError;
 
         private static PostProcessVolume volume;
+        private static PostProcessProfile volumeProfile;
         private static bool haveVignetteBase;
         private static bool baseVignette;
+        private static bool haveBloomBase;
+        private static bool baseBloomFast;
+        private static bool baseBloomFastOverride;
         private static readonly AccessTools.FieldRef<LightingManager, Transform> CurrentLightsRootRef = CreateCurrentLightsRootRef();
 
         private static AccessTools.FieldRef<LightingManager, Transform> CreateCurrentLightsRootRef()
@@ -44,8 +49,10 @@ namespace Renderforge
         // ours has been written before the first snapshot, so live == vanilla there). Vignette is null without a volume.
         internal static float VanillaLodBias { get { return haveSnapshot ? baseLodBias : QualitySettings.lodBias; } }
         internal static ShadowResolution VanillaShadowRes { get { return haveSnapshot ? baseShadowRes : QualitySettings.shadowResolution; } }
+        internal static int VanillaShadowCascades { get { return haveSnapshot ? baseShadowCascades : QualitySettings.shadowCascades; } }
         internal static AnisotropicFiltering VanillaAniso { get { return haveSnapshot ? baseAniso : QualitySettings.anisotropicFiltering; } }
         internal static bool? VanillaVignette { get { return haveVignetteBase ? baseVignette : (bool?)null; } }
+        internal static bool? VanillaBloomFast { get { return haveBloomBase ? baseBloomFast : (bool?)null; } }
 
         /// <summary>What vanilla left behind. Taken when UsePreset unwinds, and - as a fallback - immediately before the
         /// mod's first write, for the case where a preset was applied before Harmony was installed.</summary>
@@ -54,6 +61,7 @@ namespace Renderforge
             baseAniso = QualitySettings.anisotropicFiltering;
             baseLodBias = QualitySettings.lodBias;
             baseShadowRes = QualitySettings.shadowResolution;
+            baseShadowCascades = QualitySettings.shadowCascades;
             haveSnapshot = true;
         }
 
@@ -85,11 +93,12 @@ namespace Renderforge
                 RestoreAniso();
                 QualitySettings.lodBias = baseLodBias;
                 QualitySettings.shadowResolution = baseShadowRes;
+                QualitySettings.shadowCascades = baseShadowCascades;
             }
             catch (Exception ex) { Log("baseline restore failed", ex); }
         }
 
-        /// <summary>OnModDisabled: put vanilla back (scalars + vignette) and forget both baselines, so a re-enable
+        /// <summary>OnModDisabled: put vanilla back (scalars + vignette + bloom fastMode) and forget baselines, so a re-enable
         /// re-snapshots whatever the game wrote while the UsePreset patch was gone. No-op when nothing was captured.</summary>
         internal static void Disable()
         {
@@ -97,16 +106,30 @@ namespace Renderforge
             haveSnapshot = false;
             try
             {
-                Vignette vignette;
-                if (haveVignetteBase && volume != null && volume.profile != null && volume.profile.TryGetSettings(out vignette) && vignette != null)
+                bool touchedVolume = false;
+                if (volume != null && volumeProfile != null && volume.profile == volumeProfile)
                 {
-                    vignette.enabled.value = baseVignette;
-                    PostProcessManager.NeedUpdateSettings = true;
+                    Vignette vignette;
+                    if (haveVignetteBase && volumeProfile.TryGetSettings(out vignette) && vignette != null)
+                    {
+                        vignette.enabled.value = baseVignette;
+                        touchedVolume = true;
+                    }
+                    Bloom bloom;
+                    if (haveBloomBase && volumeProfile.TryGetSettings(out bloom) && bloom != null)
+                    {
+                        bloom.fastMode.overrideState = baseBloomFastOverride;
+                        bloom.fastMode.value = baseBloomFast;
+                        touchedVolume = true;
+                    }
                 }
+                if (touchedVolume) PostProcessManager.NeedUpdateSettings = true;
             }
-            catch (Exception ex) { Log("vignette restore failed", ex); }
+            catch (Exception ex) { Log("volume restore failed", ex); }
             volume = null;
+            volumeProfile = null;
             haveVignetteBase = false;
+            haveBloomBase = false;
         }
 
         /// <summary>Guard down, take the fresh baseline, put our values back on top. Called from a HarmonyFinalizer, so a
@@ -152,6 +175,9 @@ namespace Renderforge
                 QualitySettings.shadowResolution = cfg.ShadowResolution == ShadowResolutionMode.VeryHigh
                     ? ShadowResolution.VeryHigh
                     : baseShadowRes;
+                QualitySettings.shadowCascades = cfg.ShadowCascades == ShadowCascadesMode.Two && baseShadowCascades > 2
+                    ? 2
+                    : baseShadowCascades;
             }
             catch (Exception ex) { Log("scalar apply failed", ex); }
         }
@@ -178,17 +204,49 @@ namespace Renderforge
             try
             {
                 PostProcessVolume found = CurrentVolume(known);
-                if (found != volume) { volume = found; haveVignetteBase = false; }   // new clone = new baseline
-                if (volume == null || volume.profile == null) return;
+                PostProcessProfile foundProfile = found != null ? found.profile : null;
+                if (found != volume || foundProfile != volumeProfile)
+                {
+                    volume = found;
+                    volumeProfile = foundProfile;
+                    haveVignetteBase = false;
+                    haveBloomBase = false;
+                }
+                if (volume == null || volumeProfile == null) return;
+                bool dirty = false;
                 Vignette vignette;
-                if (!volume.profile.TryGetSettings(out vignette) || vignette == null) return;
-                if (!haveVignetteBase) { baseVignette = vignette.enabled.value; haveVignetteBase = true; }
-                vignette.enabled.value = cfg.Vignette == VignetteMode.Off ? false : baseVignette;
+                if (volumeProfile.TryGetSettings(out vignette) && vignette != null)
+                {
+                    if (!haveVignetteBase) { baseVignette = vignette.enabled.value; haveVignetteBase = true; }
+                    vignette.enabled.value = cfg.Vignette == VignetteMode.Off ? false : baseVignette;
+                    dirty = true;
+                }
+                Bloom bloom;
+                if (volumeProfile.TryGetSettings(out bloom) && bloom != null)
+                {
+                    if (!haveBloomBase)
+                    {
+                        baseBloomFast = bloom.fastMode.value;
+                        baseBloomFastOverride = bloom.fastMode.overrideState;
+                        haveBloomBase = true;
+                    }
+                    if (cfg.BloomFastMode)
+                    {
+                        bloom.fastMode.overrideState = true;
+                        bloom.fastMode.value = true;
+                    }
+                    else
+                    {
+                        bloom.fastMode.overrideState = baseBloomFastOverride;
+                        bloom.fastMode.value = baseBloomFast;
+                    }
+                    dirty = true;
+                }
                 // The exact invalidation vanilla performs at LightingManager.cs:167 - a public static field on PPv2's
                 // PostProcessManager (PostProcessManager.cs:25), read back by UpdateSettings (:239).
-                PostProcessManager.NeedUpdateSettings = true;
+                if (dirty) PostProcessManager.NeedUpdateSettings = true;
             }
-            catch (Exception ex) { Log("vignette apply failed", ex); }
+            catch (Exception ex) { Log("volume apply failed", ex); }
         }
 
         /// <summary>PPCLI readback: {"op":"invoke","type":"Renderforge.QualityKnobs","assembly":"Renderforge","member":"Status"}.
@@ -198,15 +256,20 @@ namespace Renderforge
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg == null) return "mod not enabled";
             return "cfg vignette=" + cfg.Vignette + " shadowRes=" + cfg.ShadowResolution
+                 + " shadowCascades=" + cfg.ShadowCascades + " bloomFast=" + cfg.BloomFastMode
                  + " aniso=" + cfg.Anisotropic + " lodBias=" + cfg.LodBias.ToString("R")
                  + " | live aniso=" + QualitySettings.anisotropicFiltering
                  + " lodBias=" + QualitySettings.lodBias.ToString("R")
                  + " shadowRes=" + QualitySettings.shadowResolution
+                 + " shadowCascades=" + QualitySettings.shadowCascades
                  + " | base have=" + haveSnapshot + " aniso=" + baseAniso
                  + " lodBias=" + baseLodBias.ToString("R") + " shadowRes=" + baseShadowRes
+                 + " shadowCascades=" + baseShadowCascades
                  + " | inUsePreset=" + InUsePreset
                  + " | vignette base=" + (haveVignetteBase ? baseVignette.ToString() : "?")
-                 + " live=" + LiveVignette();
+                 + " live=" + LiveVignette()
+                 + " | bloomFast base=" + (haveBloomBase ? baseBloomFast.ToString() : "?")
+                 + " live=" + LiveBloomFast();
         }
 
         private static string LiveVignette()
@@ -216,15 +279,40 @@ namespace Renderforge
             return vignette.enabled.value.ToString();
         }
 
+        private static string LiveBloomFast()
+        {
+            Bloom bloom;
+            if (volume == null || volume.profile == null || !volume.profile.TryGetSettings(out bloom) || bloom == null) return "?";
+            return bloom.fastMode.value.ToString() + "(ov=" + bloom.fastMode.overrideState + ")";
+        }
+
+        /// <summary>PPCLI setter for opt-in 4K/heavy-GPU knobs: {"member":"SetSceneKnobs","args":["Two",true]}.</summary>
+        public static string SetSceneKnobs(string shadowCascades, bool bloomFast)
+        {
+            var cfg = RenderforgeMod.Instance?.Cfg;
+            if (cfg == null) return "mod not enabled";
+            ShadowCascadesMode sc;
+            if (!Enum.TryParse(shadowCascades, true, out sc) || !Enum.IsDefined(typeof(ShadowCascadesMode), sc))
+                return "bad shadow cascades '" + shadowCascades + "' (Vanilla / Two)";
+            cfg.ShadowCascades = sc;
+            cfg.BloomFastMode = bloomFast;
+            ApplyAll();
+            RenderforgeMod.SaveConfig();
+            return Status();
+        }
+
         /// <summary>PPCLI setter: {"member":"SetQuality","args":["Off","VeryHigh","Force16",2.0]}. Applies live and saves.</summary>
         public static string SetQuality(string vignette, string shadowRes, string aniso, float lodBias)
         {
             var cfg = RenderforgeMod.Instance?.Cfg;
             if (cfg == null) return "mod not enabled";
             VignetteMode v; ShadowResolutionMode s; AnisotropicMode a;
-            if (!Enum.TryParse(vignette, true, out v)) return "bad vignette '" + vignette + "' (Vanilla / Off)";
-            if (!Enum.TryParse(shadowRes, true, out s)) return "bad shadow resolution '" + shadowRes + "' (Vanilla / VeryHigh)";
-            if (!Enum.TryParse(aniso, true, out a)) return "bad anisotropic '" + aniso + "' (Vanilla / Force16)";
+            if (!Enum.TryParse(vignette, true, out v) || !Enum.IsDefined(typeof(VignetteMode), v))
+                return "bad vignette '" + vignette + "' (Vanilla / Off)";
+            if (!Enum.TryParse(shadowRes, true, out s) || !Enum.IsDefined(typeof(ShadowResolutionMode), s))
+                return "bad shadow resolution '" + shadowRes + "' (Vanilla / VeryHigh)";
+            if (!Enum.TryParse(aniso, true, out a) || !Enum.IsDefined(typeof(AnisotropicMode), a))
+                return "bad anisotropic '" + aniso + "' (Vanilla / Force16)";
             cfg.Vignette = v; cfg.ShadowResolution = s; cfg.Anisotropic = a;
             cfg.LodBias = lodBias > 0f ? Mathf.Clamp(lodBias, 1f, 4f) : 0f;
             ApplyAll();

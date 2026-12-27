@@ -40,6 +40,10 @@ namespace Renderforge
     /// Texture.SetGlobalAnisotropicFilteringLimits(16, 16); the restore is the snapshot + limits (-1, -1).</summary>
     public enum AnisotropicMode { Vanilla, Force16 }
 
+    /// <summary>QualitySettings.shadowCascades. Vanilla = the captured preset value (4 on High/Ultra);
+    /// Two caps directional cascades to 2 (opt-in 4K/heavy-GPU knob, zero change on Vanilla).</summary>
+    public enum ShadowCascadesMode { Vanilla, Two }
+
     /// <summary>DLSS SR model (NGX render preset). Auto = the shim's per-mode defaults: K for DLAA/Quality/Balanced,
     /// M for Performance, L for Ultra Performance. Any other value pins that preset for EVERY mode. Only presets the
     /// SDK 310.9 header still lists: J/K/L/M transformer, E/F CNN (deprecated by NVIDIA, about half the GPU cost of K).
@@ -139,6 +143,10 @@ namespace Renderforge
         public AnisotropicMode Anisotropic = AnisotropicMode.Vanilla;
         [ConfigField("LOD detail", "0 = the graphics preset's own value. 1.0 … 4.0 keeps higher-detail models at distance (below the preset's value = less detail); costs GPU time and VRAM. Also in Options → Graphics.")]
         public float LodBias = 0f;             // 0 = vanilla (write the captured baseline back); otherwise clamped to 1..4
+        [ConfigField("Shadow cascades", "Vanilla keeps the graphics preset's cascade count (4 on Ultra); Two caps directional shadow cascades to 2 for higher FPS at 4K or in heavy scenes.")]
+        public ShadowCascadesMode ShadowCascades = ShadowCascadesMode.Vanilla;
+        [ConfigField("Fast bloom", "Off keeps the vanilla 13-tap bloom filter; On switches Bloom to Unity's faster 4-tap box filter (slightly wider glow, higher FPS at 4K).")]
+        public bool BloomFastMode = false;
         [ConfigField("Performance fixes", "Enables verified engine and UI performance optimizations (render, tactical and Geoscape hot paths). Applies live, no restart.")]
         public bool PerformanceFixes = true;
 
@@ -178,6 +186,8 @@ namespace Renderforge
             { nameof(ShadowResolution), new[] { "Разрешение теней", "«Как в игре» — значение выбранного пресета; «Очень высокое» увеличивает размер карты теней. Также в Настройки → Графика." } },
             { nameof(Anisotropic), new[] { "Анизотропная фильтрация", "«Как в игре» ничего не меняет; «16x» включает 16 выборок для всех текстур. Также в Настройки → Графика." } },
             { nameof(LodBias), new[] { "Детализация LOD", "0 = значение выбранного пресета. 1.0 … 4.0 — модели дольше остаются детальными вдали (ниже значения пресета — меньше деталей); расход GPU и видеопамяти растёт. Также в Настройки → Графика." } },
+            { nameof(ShadowCascades), new[] { "Каскады теней", "«Как в игре» сохраняет число каскадов выбранного пресета (4 на Ультра); «Two» ограничивает каскады направленных теней до 2 для более высокого FPS в 4K и тяжёлых сценах." } },
+            { nameof(BloomFastMode), new[] { "Быстрый Bloom", "Выкл — стандартный 13-точечный фильтр свечения; Вкл — более быстрый 4-точечный фильтр Unity (чуть шире ореол, выше FPS в 4K)." } },
             { nameof(PerformanceFixes), new[] { "Исправления производительности", "Включает проверенные оптимизации производительности движка и интерфейса (рендер, тактика и геоскейп). Применяется сразу, без перезапуска." } },
         };
 
@@ -293,6 +303,7 @@ namespace Renderforge
             ShadowResolution = ShadowResolution >= ShadowResolutionMode.Vanilla && ShadowResolution <= ShadowResolutionMode.VeryHigh ? ShadowResolution : ShadowResolutionMode.Vanilla;
             Anisotropic = Anisotropic >= AnisotropicMode.Vanilla && Anisotropic <= AnisotropicMode.Force16 ? Anisotropic : AnisotropicMode.Vanilla;
             LodBias = !float.IsNaN(LodBias) && !float.IsInfinity(LodBias) && LodBias > 0f ? Mathf.Clamp(LodBias, 1f, 4f) : 0f;
+            ShadowCascades = Enum.IsDefined(typeof(ShadowCascadesMode), ShadowCascades) ? ShadowCascades : ShadowCascadesMode.Vanilla;
         }
 
         /// <summary>NVSDK_NGX_DLSS_Hint_Render_Preset value for Dlss_SetDlssPreset; 0 = the shim's per-mode defaults.</summary>

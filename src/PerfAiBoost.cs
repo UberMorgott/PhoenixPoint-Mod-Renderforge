@@ -1,14 +1,18 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Base;
 using Base.AI;
 using Base.AI.Defs;
+using Base.Collections;
 using Base.Core;
 using Base.Entities;
+using Base.Entities.Statuses;
 using Base.Levels;
 using Base.Levels.Nav;
 using Base.Levels.Nav.Tiled;
@@ -16,6 +20,7 @@ using Base.Utils;
 using Base.Utils.Maths;
 using HarmonyLib;
 using PhoenixPoint.Common.Entities;
+using PhoenixPoint.Common.Entities.Characters;
 using PhoenixPoint.Common.Utils;
 using PhoenixPoint.Tactical.AI;
 using PhoenixPoint.Tactical.AI.Considerations;
@@ -27,6 +32,7 @@ using PhoenixPoint.Tactical.Entities.Statuses;
 using PhoenixPoint.Tactical.Entities.Weapons;
 using PhoenixPoint.Tactical.Levels;
 using PhoenixPoint.Tactical.Levels.Destruction;
+using PhoenixPoint.Tactical.Levels.Mist;
 using PhoenixPoint.Tactical.View;
 using UnityEngine;
 
@@ -59,6 +65,25 @@ namespace Renderforge
         private static int _supportBoundsHits;
         private static int _colliderBoundsHits;
 
+        // Batch 1 (BitAiTurbo) stats
+        private static int _vis8AimFast;
+        private static int _vis8DummySnap;
+        private static int _safePosRuns;
+        private static int _shootScoresRuns;
+        private static int _disabledFilterHits;
+        private static int _disabledFilterRebuilds;
+        private static int _moveAsyncRuns;
+        private static int _coverHits;
+        private static int _coverMisses;
+        private static int _coverInvalidations;
+        private static int _owFastSkip;
+        private static int _npAStarRuns;
+        private static long _aiThinkMs;
+        private static long _aiPrecalcWaitMs;
+        private static long _aiTurnMs;
+        private static long _aiEvalPrecalcMs;
+        private static int _activeAiTurnDepth;
+
         internal static void Reset()
         {
             // #2 TiledNav flood memo scratch is [ThreadStatic] and always cleared in finally; never mutate cross-thread.
@@ -81,17 +106,47 @@ namespace Renderforge
             _supportNonDbColliders.Clear();
             _supportNodeCache.Clear();
             _inSupportTick = false;
+
+            // Batch 1 (BitAiTurbo) caches, scratch & telemetry
+            _aimPointListPool.Clear();
+            _shootTargetScratchPool.Clear();
+            _disabledFilterCache = new ConditionalWeakTable<AIAbilityDisabledStateConsiderationDef, DisabledFilterCacheEntry>();
+            OnCoverMapLifecycle();
+            Array.Clear(_coverClipsBuf, 0, _coverClipsBuf.Length);
+            _activeOverwatches.Clear();
+            _overwatchSynced = false;
+            Interlocked.Exchange(ref _aiThinkMs, 0L);
+            Interlocked.Exchange(ref _aiPrecalcWaitMs, 0L);
+            Interlocked.Exchange(ref _aiTurnMs, 0L);
+            Interlocked.Exchange(ref _aiEvalPrecalcMs, 0L);
         }
 
         internal static void AppendStats(StringBuilder sb)
         {
+            long thinkMs = Interlocked.Read(ref _aiThinkMs);
+            long precalcMs = Interlocked.Read(ref _aiPrecalcWaitMs);
+            long turnMs = Interlocked.Read(ref _aiTurnMs);
+            // aiTime=think/precalc/other/turn (other includes TimeYield waits, execution, animations & settling).
+            long otherMs = turnMs - thinkMs - precalcMs;
+            if (otherMs < 0L)
+                otherMs = 0L;
+
             sb.Append(" visCull=").Append(_visionLineCulled).Append('/').Append(_visionActorCulled)
               .Append(" flood=").Append(_floodMemoRuns).Append('/').Append(_floodMemoHits)
               .Append(" rmLink=").Append(_removeLinkHits)
               .Append(" aiEval=").Append(_evalTargetsRuns).Append('/').Append(_evalCurvesSaved)
               .Append(" mvZone=").Append(_moveZoneRuns).Append('/').Append(_moveZoneCoverHits)
               .Append(" safePath=").Append(_safePathRuns).Append('/').Append(_safePathEnemySkipped)
-              .Append(" sup=").Append(_supportTicks).Append('/').Append(_supportBoundsHits).Append('/').Append(_colliderBoundsHits);
+              .Append(" sup=").Append(_supportTicks).Append('/').Append(_supportBoundsHits).Append('/').Append(_colliderBoundsHits)
+              .Append(" vis8=").Append(_vis8AimFast).Append('/').Append(_vis8DummySnap)
+              .Append(" safePos=").Append(_safePosRuns)
+              .Append(" shootSc=").Append(_shootScoresRuns)
+              .Append(" disFilt=").Append(_disabledFilterHits).Append('/').Append(_disabledFilterRebuilds)
+              .Append(" mvAsync=").Append(_moveAsyncRuns)
+              .Append(" cov=").Append(_coverHits).Append('/').Append(_coverMisses).Append('/').Append(_coverInvalidations)
+              .Append(" owSkip=").Append(_owFastSkip)
+              .Append(" npAStar=").Append(_npAStarRuns)
+              .Append(" aiTime=").Append(thinkMs).Append('/').Append(precalcMs).Append('/').Append(otherMs).Append('/').Append(turnMs);
         }
 
         private static AccessTools.FieldRef<TObj, TField> CreateFieldRef<TObj, TField>(string fieldName)
@@ -113,9 +168,31 @@ namespace Renderforge
         }
 
         // =====================================================================
-        // #1 TacticalFactionVision.CheckVisibleLine + CheckVisibleLineBetweenActors (public 7-arg)
+        // #1 TacticalFactionVision.CheckVisibleLine + private 8-arg CheckVisibleLineBetweenActors
         // =====================================================================
         private const float VisionCullEps = 0.05f;
+        private static readonly List<List<Vector3>> _aimPointListPool = new List<List<Vector3>>(4);
+        private static readonly AccessTools.FieldRef<CharacterTargetDummy, Dictionary<IDamageReceiver, DamageTracker>> _dummyTrackersRef =
+            CreateFieldRef<CharacterTargetDummy, Dictionary<IDamageReceiver, DamageTracker>>("_trackers");
+
+        private static List<Vector3> RentAimPointList()
+        {
+            int last = _aimPointListPool.Count - 1;
+            if (last >= 0)
+            {
+                List<Vector3> list = _aimPointListPool[last];
+                _aimPointListPool.RemoveAt(last);
+                return list;
+            }
+            return new List<Vector3>(16);
+        }
+
+        private static void ReturnAimPointList(List<Vector3> list)
+        {
+            list.Clear();
+            if (_aimPointListPool.Count < 4)
+                _aimPointListPool.Add(list);
+        }
 
         internal static bool CheckVisibleLinePrefix(
             TacticalActorBase fromActor,
@@ -172,18 +249,34 @@ namespace Renderforge
             return true;
         }
 
-        internal static bool CheckVisibleLineBetweenActorsPrefix(
+        internal static bool CheckVisibleLineBetweenActors8Prefix(
             TacticalActorBase fromActor,
             Vector3 fromActorPos,
             TacticalActorBase toActor,
             bool checkAllPoints,
+            float basePerceptionRange,
             Vector3? otherPos,
             float rangeMultiplier,
+            PhysicsCast visibilityCast,
             ref bool __result)
         {
-            if (!PerfFixes.IsOn(PerfFixes.BitAiBoost))
+            bool boostOn = PerfFixes.IsOn(PerfFixes.BitAiBoost);
+            bool turboOn = PerfFixes.IsOn(PerfFixes.BitAiTurbo);
+            if (!boostOn && !turboOn)
                 return true;
-            if (fromActor == null || toActor == null || fromActor == toActor || !fromActor.InPlay || !toActor.InPlay)
+            if (fromActor == null || toActor == null)
+                return true;
+            if (fromActor == toActor)
+            {
+                if (turboOn)
+                {
+                    __result = true;
+                    return false;
+                }
+                return true;
+            }
+            // Let vanilla emit its exact Debug.LogError if either actor is not in play.
+            if (!fromActor.InPlay || !toActor.InPlay)
                 return true;
 
             TacticalPerceptionBase fromPercep = fromActor.TacticalPerceptionBase;
@@ -191,63 +284,161 @@ namespace Renderforge
             if (fromPercep == null || toPercep == null || toActor.TacticalLevel == null || toActor.TacticalLevel.LightsManager == null)
                 return true;
 
-            // Public 7-arg overload always passes basePerceptionRange = 0f -> CalculateMinPerceptionRange(toActor, 0f) == 0f.
+            Vector3 dst = otherPos.HasValue ? toPercep.GetVisionPointAt(otherPos.Value) : toActor.VisionPoint;
             float nightVision = TacticalFactionVision.GetNightVisionValue(fromActor);
             float mult = rangeMultiplier * TacticalFactionVision.GetSizeAndStealthVisibilityMultiplier(toActor);
             mult *= Mathf.Max(toActor.TacticalLevel.LightsManager.GetIlluminationFactorFor(toActor), nightVision);
 
-            float baseRange = 0f;
+            // Exact CalculateMinPerceptionRange(toActor, basePerceptionRange).
+            float minRange = float.IsInfinity(basePerceptionRange)
+                ? basePerceptionRange
+                : (toActor.IsCloaked ? 0f : basePerceptionRange);
+
+            float baseRange = minRange;
             if (fromActor.IsFromViewerFaction)
             {
-                baseRange = Mathf.Max(0f, TacticalNavigationComponent.ExtendRangeWithNavAgentRadius(1.45f, fromActor));
+                baseRange = Mathf.Max(baseRange, TacticalNavigationComponent.ExtendRangeWithNavAgentRadius(1.45f, fromActor));
             }
             float effectiveRange = (fromActor is TacticalActor fromTa)
                 ? fromTa.CharacterStats.GetPerception()
                 : fromPercep.TacticalPerceptionBaseDef.PerceptionRange;
             effectiveRange *= mult;
             effectiveRange = Mathf.Max(effectiveRange, baseRange);
-            if (float.IsNaN(effectiveRange) || float.IsInfinity(effectiveRange))
+
+            if (!float.IsNaN(effectiveRange) && !float.IsInfinity(effectiveRange))
+            {
+                Vector3 visionPointAt = fromPercep.GetVisionPointAt(fromActorPos);
+                float distSq = (dst - visionPointAt).sqrMagnitude;
+                if (!float.IsNaN(distSq))
+                {
+                    if (effectiveRange < 0f)
+                    {
+                        __result = false;
+                        _visionActorCulled++;
+                        return false;
+                    }
+
+                    TacticalPerception fromTp = fromPercep as TacticalPerception;
+                    float peekDist = (fromTp != null && fromTp.UsesCovers)
+                        ? Mathf.Abs(fromTp.TacticalPerceptionDef.VisionPeekDistance)
+                        : 0f;
+
+                    float aimMargin = 0f;
+                    if (checkAllPoints && toActor is TacticalActor)
+                    {
+                        // Generous conservative sphere around target vision point covering all idle/pose aim points (human..Scylla).
+                        Capsule cap = toPercep.GetCapsuleLocal();
+                        float toHeight = Mathf.Max(Mathf.Max(cap.p0.y, cap.p1.y) + cap.r, toPercep.VisionHeight);
+                        NavMeshNavigationComponent nav = toPercep.Navigation;
+                        float navRadius = (nav != null && nav.AgentNavSettings.AgentRadius > cap.r)
+                            ? nav.AgentNavSettings.AgentRadius
+                            : cap.r;
+                        aimMargin = toHeight + navRadius * 2f + 2.5f;
+                    }
+
+                    float maxReach = effectiveRange + peekDist + aimMargin + VisionCullEps;
+                    if (distSq > maxReach * maxReach)
+                    {
+                        __result = false;
+                        _visionActorCulled++;
+                        return false;
+                    }
+                }
+            }
+
+            if (!turboOn)
                 return true;
 
-            Vector3 visionPointAt = fromPercep.GetVisionPointAt(fromActorPos);
-            Vector3 dst = otherPos.HasValue ? toPercep.GetVisionPointAt(otherPos.Value) : toActor.VisionPoint;
-            float distSq = (dst - visionPointAt).sqrMagnitude;
-            if (float.IsNaN(distSq))
-                return true;
-
-            if (effectiveRange < 0f)
+            bool coverScope = EnterSyncCoverScope(fromActor.Map);
+            try
             {
-                __result = false;
-                _visionActorCulled++;
-                return false;
+                if (TacticalFactionVision.CheckVisibleLine(fromActor, fromActorPos, dst, minRange, mult, true, visibilityCast))
+                {
+                    __result = true;
+                    return false;
+                }
+
+                TacticalActor tacticalActor = toActor as TacticalActor;
+                if (!checkAllPoints || tacticalActor == null)
+                {
+                    __result = false;
+                    return false;
+                }
+
+                // Snapshot aim point positions into a reentrant pooled List<Vector3> (zero LINQ / ToList allocs;
+                // preserves TacticalActor.GetAimPoints() & MP2 TacticalObjectiveSync.MissionAimPoints null filter;
+                // TargetDummy positions are ALWAYS snapshotted before Deactivate(), never raycast during active dummy).
+                List<Vector3> aimPoints = RentAimPointList();
+                try
+                {
+                    if (!otherPos.HasValue)
+                    {
+                        IEnumerable<Transform> points = tacticalActor.GetAimPoints();
+                        if (points != null)
+                        {
+                            foreach (Transform ap in points)
+                            {
+                                if (ap != null)
+                                    aimPoints.Add(ap.position);
+                            }
+                        }
+                        _vis8AimFast++;
+                    }
+                    else
+                    {
+                        CharacterTargetDummy dummy = tacticalActor.TargetDummy;
+                        dummy.PlaceForIdle(otherPos.Value, false, false);
+                        try
+                        {
+                            if (_dummyTrackersRef != null)
+                            {
+                                Dictionary<IDamageReceiver, DamageTracker> trackers = _dummyTrackersRef(dummy);
+                                foreach (KeyValuePair<IDamageReceiver, DamageTracker> kv in trackers)
+                                {
+                                    Transform ap = kv.Value.GetAimPoint();
+                                    if (ap != null)
+                                        aimPoints.Add(ap.position);
+                                }
+                            }
+                            else
+                            {
+                                foreach (Transform ap in dummy.GetAimPoints())
+                                {
+                                    if (ap != null)
+                                        aimPoints.Add(ap.position);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            dummy.Deactivate();
+                        }
+                        _vis8DummySnap++;
+                    }
+
+                    int count = aimPoints.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (TacticalFactionVision.CheckVisibleLine(fromActor, fromActorPos, aimPoints[i], minRange, mult, true, visibilityCast))
+                        {
+                            __result = true;
+                            return false;
+                        }
+                    }
+
+                    __result = false;
+                    return false;
+                }
+                finally
+                {
+                    ReturnAimPointList(aimPoints);
+                }
             }
-
-            TacticalPerception fromTp = fromPercep as TacticalPerception;
-            float peekDist = (fromTp != null && fromTp.UsesCovers)
-                ? Mathf.Abs(fromTp.TacticalPerceptionDef.VisionPeekDistance)
-                : 0f;
-
-            float aimMargin = 0f;
-            if (checkAllPoints && toActor is TacticalActor)
+            finally
             {
-                // Generous conservative sphere around target vision point covering all idle/pose aim points (human..Scylla).
-                Capsule cap = toPercep.GetCapsuleLocal();
-                float toHeight = Mathf.Max(Mathf.Max(cap.p0.y, cap.p1.y) + cap.r, toPercep.VisionHeight);
-                NavMeshNavigationComponent nav = toPercep.Navigation;
-                float navRadius = (nav != null && nav.AgentNavSettings.AgentRadius > cap.r)
-                    ? nav.AgentNavSettings.AgentRadius
-                    : cap.r;
-                aimMargin = toHeight + navRadius * 2f + 2.5f;
+                if (coverScope)
+                    ExitSyncCoverScope();
             }
-
-            float maxReach = effectiveRange + peekDist + aimMargin + VisionCullEps;
-            if (distSq > maxReach * maxReach)
-            {
-                __result = false;
-                _visionActorCulled++;
-                return false;
-            }
-            return true;
         }
 
         // =====================================================================
@@ -1270,19 +1461,28 @@ namespace Renderforge
             if (pathCount == 0)
                 return false;
 
-            float pathLength = path[pathCount - 1].CumulativeDistance;
-            for (float distance = 0f; distance < pathLength; distance += 1f)
+            bool coverScope = EnterSyncCoverScope(targetActor != null ? targetActor.Map : null);
+            try
             {
-                Vector3 pt = pathRequest.PointAtDistance(distance);
-                if (CheckEnemiesAtPoint(enemies, enemyCount, targetActor, pt, enemiesThatCanSeeTheTarget))
+                float pathLength = path[pathCount - 1].CumulativeDistance;
+                for (float distance = 0f; distance < pathLength; distance += 1f)
+                {
+                    Vector3 pt = pathRequest.PointAtDistance(distance);
+                    if (CheckEnemiesAtPoint(enemies, enemyCount, targetActor, pt, enemiesThatCanSeeTheTarget))
+                        return true;
+                }
+
+                Vector3 lastPt = path[pathCount - 1].Position;
+                if (CheckEnemiesAtPoint(enemies, enemyCount, targetActor, lastPt, enemiesThatCanSeeTheTarget))
                     return true;
+
+                return enemiesThatCanSeeTheTarget.Count > 0;
             }
-
-            Vector3 lastPt = path[pathCount - 1].Position;
-            if (CheckEnemiesAtPoint(enemies, enemyCount, targetActor, lastPt, enemiesThatCanSeeTheTarget))
-                return true;
-
-            return enemiesThatCanSeeTheTarget.Count > 0;
+            finally
+            {
+                if (coverScope)
+                    ExitSyncCoverScope();
+            }
         }
 
         private static bool CheckEnemiesAtPoint(
@@ -1676,6 +1876,1269 @@ namespace Renderforge
                 _inSupportTick = false;
             }
         }
+
+        // =====================================================================
+        // #7 Batch 1 (BitAiTurbo): AISafePositionConsideration 4-bit cover mask
+        // =====================================================================
+        private static int TryGetOrthoDirBit(Vector3 dir)
+        {
+            if (dir.y == 0f)
+            {
+                if (dir.z == 0f)
+                {
+                    if (dir.x == 1f) return 1 << 0;
+                    if (dir.x == -1f) return 1 << 1;
+                }
+                else if (dir.x == 0f)
+                {
+                    if (dir.z == 1f) return 1 << 2;
+                    if (dir.z == -1f) return 1 << 3;
+                }
+            }
+            return 0;
+        }
+
+        private static float SafePosGetCoverProtection(AISafePositionConsiderationDef def, CoverType coverType)
+        {
+            switch (coverType)
+            {
+                case CoverType.None: return def.NoneCoverProtection;
+                case CoverType.Low: return def.LowCoverProtection;
+                case CoverType.High: return def.HighCoverProtection;
+                default: throw new ArgumentException("Can't get cover protection for invalid CoverType");
+            }
+        }
+
+        private static void PopulateFallbackCoverSet(HashSet<Vector3> set, int mask)
+        {
+            if ((mask & (1 << 0)) != 0) set.Add(Vector3.right);
+            if ((mask & (1 << 1)) != 0) set.Add(Vector3.left);
+            if ((mask & (1 << 2)) != 0) set.Add(Vector3.forward);
+            if ((mask & (1 << 3)) != 0) set.Add(Vector3.back);
+        }
+
+        internal static bool SafePositionEvaluatePrefix(
+            AISafePositionConsideration __instance,
+            IAIActor actor,
+            IAITarget target,
+            ref float __result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitAiTurbo))
+                return true;
+
+            _safePosRuns++;
+            TacticalActor tacticalActor = (TacticalActor)actor;
+            TacAITarget tacAITarget = (TacAITarget)target;
+            TacticalVoxelMatrix voxelMatrix = tacticalActor.TacticalLevel.VoxelMatrix;
+            if (!tacticalActor.IsImmuneTo(voxelMatrix.VoxelMatrixData.FireDamageTypeDef))
+            {
+                TacticalVoxel voxel = voxelMatrix.GetVoxel(tacAITarget.Pos);
+                if (voxel == null)
+                {
+                    if (voxelMatrix.IsPositionInBounds(tacAITarget.Pos))
+                    {
+                        Debug.LogError($"[ERROR] Voxel at position {tacAITarget.Pos} is null. This should not happen.");
+                    }
+                }
+                else if (voxel.GetVoxelType() == TacticalVoxelType.Fire)
+                {
+                    __result = 0f;
+                    return false;
+                }
+            }
+
+            AISafePositionConsiderationDef def = __instance.Def;
+            int coverMask = 0;
+            HashSet<Vector3> fallbackDirs = null;
+            float num = 0f;
+            float num2 = 0f;
+            int num3 = 0;
+            int num4 = 0;
+            float num5 = def.VisionRange * def.VisionRange;
+            Vector3 targetPos = tacAITarget.Pos;
+            TacticalPerception perception = tacticalActor.TacticalPerception;
+            TacticalMap map = tacticalActor.Map;
+            float actorHeight = perception.Height;
+
+            IEnumerable<TacticalActorBase> enemies = tacticalActor.TacticalFaction.AIBlackboard.GetEnemies(tacticalActor.AIActor.GetEnemyMask(def.EnemyMask));
+            bool coverScope = EnterSyncCoverScope(map);
+            try
+            {
+                foreach (TacticalActorBase enemy in enemies)
+                {
+                    ProcessSafePosEnemy(
+                        enemy, tacticalActor, targetPos, num5, perception, map, actorHeight, def,
+                        ref num, ref num2, ref num3, ref num4, ref coverMask, ref fallbackDirs);
+                }
+            }
+            finally
+            {
+                if (coverScope)
+                    ExitSyncCoverScope();
+            }
+
+            float num6 = 1f;
+            if (num2 > 0f)
+                num6 = num / num2;
+
+            float num7 = 1f;
+            if (num3 > 0)
+                num7 = (num3 == num4) ? def.VisionScoreWhenVisibleByAllEnemies : (1f - (float)num4 / (float)num3);
+
+            if (fallbackDirs != null && fallbackDirs.Count > TacticalMap.OrthogonalGridDirections.Count)
+            {
+                string text = "";
+                foreach (Vector3 item in fallbackDirs)
+                    text = string.Concat(text, item, " ");
+                Debug.LogError($"!!! More than {TacticalMap.OrthogonalGridDirections.Count} cover directions calculated by {def.name}, while evaluating ai actions of {tacticalActor}: " + text, tacticalActor);
+            }
+
+            __result = num6 * num7;
+            return false;
+        }
+
+        private static void ProcessSafePosEnemy(
+            TacticalActorBase enemy,
+            TacticalActor tacticalActor,
+            Vector3 targetPos,
+            float visionRangeSq,
+            TacticalPerception perception,
+            TacticalMap map,
+            float actorHeight,
+            AISafePositionConsiderationDef def,
+            ref float num,
+            ref float num2,
+            ref int num3,
+            ref int num4,
+            ref int coverMask,
+            ref HashSet<Vector3> fallbackDirs)
+        {
+            num3++;
+            Vector3 enemyPos = enemy.Pos;
+            if (!((targetPos - enemyPos).sqrMagnitude < visionRangeSq)
+                || !TacticalFactionVision.CheckVisibleLineBetweenActors(enemy, enemyPos, tacticalActor, true, targetPos))
+            {
+                return;
+            }
+            num4++;
+            Vector3 vector = enemyPos - targetPos;
+            if (Utl.Equals(vector.x, 0f) && Utl.Equals(vector.z, 0f))
+            {
+                Debug.LogWarning($"Enemy {enemy.name} is in direction {vector} - above/below me {tacticalActor.name}. This enemy is ignored.", tacticalActor);
+                return;
+            }
+            Vector3 coverDirection = perception.GetCoverDirection(targetPos, vector);
+            if (fallbackDirs == null)
+            {
+                int bit = TryGetOrthoDirBit(coverDirection);
+                if (bit != 0)
+                {
+                    if ((coverMask & bit) == 0)
+                    {
+                        CoverInfo coverInfo = map.GetCoverInfoInDirection(targetPos, coverDirection, actorHeight);
+                        coverMask |= bit;
+                        num += SafePosGetCoverProtection(def, coverInfo.CoverType);
+                        num2 += def.HighCoverProtection;
+                    }
+                    return;
+                }
+                fallbackDirs = new HashSet<Vector3>(Vector3EqualityComparer.Default);
+                PopulateFallbackCoverSet(fallbackDirs, coverMask);
+            }
+
+            if (!fallbackDirs.Contains(coverDirection))
+            {
+                CoverInfo coverInfo = map.GetCoverInfoInDirection(targetPos, coverDirection, actorHeight);
+                fallbackDirs.Add(coverDirection);
+                num += SafePosGetCoverProtection(def, coverInfo.CoverType);
+                num2 += def.HighCoverProtection;
+            }
+        }
+
+        // =====================================================================
+        // #8 Batch 1 (BitAiTurbo): AIUtil.GetShootTargetsWithScores scratch
+        // =====================================================================
+        private static readonly List<List<TacticalAbilityTarget>> _shootTargetScratchPool = new List<List<TacticalAbilityTarget>>(4);
+        private static readonly Comparison<KeyValuePair<TacticalAbilityTarget, float>> _shootScoreDescComparer = CompareShootTargetScoreDesc;
+
+        private static int CompareShootTargetScoreDesc(KeyValuePair<TacticalAbilityTarget, float> a, KeyValuePair<TacticalAbilityTarget, float> b)
+        {
+            return b.Value.CompareTo(a.Value);
+        }
+
+        private static List<TacticalAbilityTarget> RentShootTargetScratch()
+        {
+            int last = _shootTargetScratchPool.Count - 1;
+            if (last >= 0)
+            {
+                List<TacticalAbilityTarget> list = _shootTargetScratchPool[last];
+                _shootTargetScratchPool.RemoveAt(last);
+                return list;
+            }
+            return new List<TacticalAbilityTarget>(16);
+        }
+
+        private static void ReturnShootTargetScratch(List<TacticalAbilityTarget> list)
+        {
+            list.Clear();
+            if (_shootTargetScratchPool.Count < 4)
+                _shootTargetScratchPool.Add(list);
+        }
+
+        internal static bool GetShootTargetsWithScoresPrefix(
+            Weapon weapon,
+            TacticalAbilityTarget target,
+            Vector3 shooterPosition,
+            ref List<KeyValuePair<TacticalAbilityTarget, float>> __result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitAiTurbo))
+                return true;
+
+            _shootScoresRuns++;
+            List<TacticalAbilityTarget> scratch = RentShootTargetScratch();
+            try
+            {
+                // Fully drain GetShootTargets first so TargetDummyActivationLock is released before scoring.
+                foreach (TacticalAbilityTarget t in weapon.GetShootTargets(target, shooterPosition))
+                    scratch.Add(t);
+
+                int count = scratch.Count;
+                List<KeyValuePair<TacticalAbilityTarget, float>> results = new List<KeyValuePair<TacticalAbilityTarget, float>>(count);
+                DamagePayload payload = weapon.GetDamagePayload();
+                for (int i = 0; i < count; i++)
+                {
+                    TacticalAbilityTarget item = scratch[i];
+                    DamageResult damageResult = default(DamageResult);
+                    IDamageReceiver receiver = (IDamageReceiver)item.TacticalItem ?? item.Actor;
+                    payload.CalculateDamageResultForAiTarget(item.Actor, receiver, ref damageResult);
+                    float score = damageResult.HealthDamage + damageResult.ArmorDamage;
+                    results.Add(new KeyValuePair<TacticalAbilityTarget, float>(item, score));
+                }
+                results.Sort(_shootScoreDescComparer);
+                __result = results;
+                return false;
+            }
+            finally
+            {
+                ReturnShootTargetScratch(scratch);
+            }
+        }
+
+        // =====================================================================
+        // #9 Batch 1 (BitAiTurbo): AIAbilityDisabledStateConsideration cached filter
+        // =====================================================================
+        private sealed class DisabledFilterCacheEntry
+        {
+            public string[] Snapshot;
+            public IgnoredAbilityDisabledStatesFilter Filter;
+        }
+
+        private static ConditionalWeakTable<AIAbilityDisabledStateConsiderationDef, DisabledFilterCacheEntry> _disabledFilterCache =
+            new ConditionalWeakTable<AIAbilityDisabledStateConsiderationDef, DisabledFilterCacheEntry>();
+        private static readonly ConditionalWeakTable<AIAbilityDisabledStateConsiderationDef, DisabledFilterCacheEntry>.CreateValueCallback _createDisabledFilterEntry =
+            CreateDisabledFilterEntry;
+
+        private static DisabledFilterCacheEntry CreateDisabledFilterEntry(AIAbilityDisabledStateConsiderationDef key) => new DisabledFilterCacheEntry();
+
+        private static bool IgnoredStatesMatch(string[] current, string[] snapshot)
+        {
+            if (snapshot == null || current.Length != snapshot.Length)
+                return false;
+            for (int i = 0; i < current.Length; i++)
+            {
+                if (!string.Equals(current[i], snapshot[i], StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+
+        internal static bool DisabledStateEvaluatePrefix(
+            AIAbilityDisabledStateConsideration __instance,
+            IAIActor actor,
+            IAITarget target,
+            ref float __result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitAiTurbo))
+                return true;
+
+            AIAbilityDisabledStateConsiderationDef def = __instance.Def;
+            TacticalActorBase actor2 = (TacticalActorBase)actor;
+            TacAITarget target2 = target as TacAITarget;
+            TacticalAbility ability = def.GetAbility(actor2, target2);
+            if (ability == null)
+            {
+                __result = 0f;
+                return false;
+            }
+
+            string[] ignored = def.IgnoredStates;
+            if (ignored == null)
+                return true;
+
+            DisabledFilterCacheEntry entry = _disabledFilterCache.GetValue(def, _createDisabledFilterEntry);
+            IgnoredAbilityDisabledStatesFilter filter;
+            if (entry.Filter != null && IgnoredStatesMatch(ignored, entry.Snapshot))
+            {
+                filter = entry.Filter;
+                _disabledFilterHits++;
+            }
+            else
+            {
+                int len = ignored.Length;
+                string[] snap = new string[len];
+                AbilityDisabledState[] states = new AbilityDisabledState[len];
+                for (int i = 0; i < len; i++)
+                {
+                    snap[i] = ignored[i];
+                    states[i] = new AbilityDisabledState(ignored[i]);
+                }
+                filter = new IgnoredAbilityDisabledStatesFilter(states);
+                entry.Snapshot = snap;
+                entry.Filter = filter;
+                _disabledFilterRebuilds++;
+            }
+
+            __result = (ability.GetDisabledState(filter).Key == def.AbilityDisabledState) ? 1f : 0f;
+            return false;
+        }
+
+        // =====================================================================
+        // #10 Batch 1 (BitAiTurbo): MoveAbility.CacheTargetsDataInRangeAsync (no throwaway ToList)
+        // =====================================================================
+        private static bool _moveAsyncInitDone;
+        private static bool _moveAsyncReady;
+        private static Func<MoveAbility, TacticalPathRequest, Vector3, float, IEnumerable<MoveAbilityTargetData>> _moveGetTargetsInRange;
+
+        internal static bool InitMoveAsyncBridge()
+        {
+            if (_moveAsyncInitDone)
+                return _moveAsyncReady;
+            _moveAsyncInitDone = true;
+
+            MethodInfo mi = AccessTools.Method(
+                typeof(MoveAbility),
+                "GetTargetsDataInRange",
+                new[] { typeof(TacticalPathRequest), typeof(Vector3), typeof(float) });
+            if (mi != null)
+            {
+                try
+                {
+                    _moveGetTargetsInRange = (Func<MoveAbility, TacticalPathRequest, Vector3, float, IEnumerable<MoveAbilityTargetData>>)Delegate.CreateDelegate(
+                        typeof(Func<MoveAbility, TacticalPathRequest, Vector3, float, IEnumerable<MoveAbilityTargetData>>), mi);
+                }
+                catch (Exception)
+                {
+                    _moveGetTargetsInRange = null;
+                }
+            }
+            _moveAsyncReady = _moveGetTargetsInRange != null;
+            return _moveAsyncReady;
+        }
+
+        internal static bool MoveCacheTargetsAsyncPrefix(
+            MoveAbility __instance,
+            TacticalPathRequest pathRequest,
+            float range,
+            ref IEnumerator<NextUpdate> __result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitAiTurbo) || !_moveAsyncReady)
+                return true;
+
+            _moveAsyncRuns++;
+            __result = FastCacheTargetsDataInRangeAsync(__instance, pathRequest, range);
+            return false;
+        }
+
+        internal static void MoveCacheTargetsAsyncPostfix(ref IEnumerator<NextUpdate> __result)
+        {
+            if (__result != null && Volatile.Read(ref _activeAiTurnDepth) > 0)
+                __result = new TimedPrecalcEnumerator(__result);
+        }
+
+        private static IEnumerator<NextUpdate> FastCacheTargetsDataInRangeAsync(
+            MoveAbility ability,
+            TacticalPathRequest pathRequest,
+            float range)
+        {
+            TacticalActor tacActor = ability.TacticalActor;
+            TacticalAbility[] ignoredAbilities = new TacticalAbility[]
+            {
+                tacActor.GetAbility<PanicAbility>(),
+                tacActor.GetAbility<AIEvaluationAbility>()
+            };
+            if (tacActor.HasExecutingAbility(ignoredAbilities))
+            {
+                Debug.LogError(ability.GetType().Name + ".CacheTargetsDataInRangeAsync() shouldn't be called while " + tacActor.name + " is executing abilities. This will invalidate the situation cache at wrong time.");
+            }
+
+            Vector3 actorPos = tacActor.Pos;
+            Func<MoveAbility, TacticalPathRequest, Vector3, float, IEnumerable<MoveAbilityTargetData>> getTargets = _moveGetTargetsInRange;
+            Action taskAction = delegate
+            {
+                // Drain sequence completely so MoveAbilityTargets' CachedEnumerable populates without a throwaway ToList().
+                using (IEnumerator<MoveAbilityTargetData> en = getTargets(ability, pathRequest, actorPos, range).GetEnumerator())
+                {
+                    while (en.MoveNext()) { }
+                }
+            };
+            ExecuteOnMainThread component = GameUtl.Game().GetComponent<ExecuteOnMainThread>();
+            yield return ability.Timing.Call(component.RunAsTask(taskAction));
+        }
+
+        // =====================================================================
+        // #11 Batch 1 (BitAiTurbo): Sync-scoped cover cache + precomputed 6-AABB fast path
+        // =====================================================================
+        [StructLayout(LayoutKind.Explicit)]
+        private struct FloatIntUnion
+        {
+            [FieldOffset(0)] public float F;
+            [FieldOffset(0)] public int I;
+        }
+
+        private static int FloatToRawIntBits(float value)
+        {
+            FloatIntUnion u = default(FloatIntUnion);
+            u.F = value;
+            return u.I;
+        }
+
+        private struct CoverCacheKey : IEquatable<CoverCacheKey>
+        {
+            public readonly int Gx;
+            public readonly int Gy;
+            public readonly int Gz;
+            public readonly int Dx;
+            public readonly int Dz;
+
+            public CoverCacheKey(Vector3 groundPos, Vector3 dir)
+            {
+                Gx = FloatToRawIntBits(groundPos.x);
+                Gy = FloatToRawIntBits(groundPos.y);
+                Gz = FloatToRawIntBits(groundPos.z);
+                Dx = FloatToRawIntBits(dir.x);
+                Dz = FloatToRawIntBits(dir.z);
+            }
+
+            public bool Equals(CoverCacheKey other)
+            {
+                return Gx == other.Gx && Gy == other.Gy && Gz == other.Gz && Dx == other.Dx && Dz == other.Dz;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is CoverCacheKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = Gx;
+                    h = (h * 397) ^ Gy;
+                    h = (h * 397) ^ Gz;
+                    h = (h * 397) ^ Dx;
+                    h = (h * 397) ^ Dz;
+                    return h;
+                }
+            }
+        }
+
+        private sealed class CoverCacheKeyComparer : IEqualityComparer<CoverCacheKey>
+        {
+            public bool Equals(CoverCacheKey x, CoverCacheKey y) => x.Equals(y);
+            public int GetHashCode(CoverCacheKey obj) => obj.GetHashCode();
+        }
+
+        private static readonly CoverCacheKeyComparer _coverKeyComparer = new CoverCacheKeyComparer();
+        private static readonly Dictionary<CoverCacheKey, byte> _syncCoverEntries = new Dictionary<CoverCacheKey, byte>(256, _coverKeyComparer);
+        private static TacticalMap _syncCoverScopeMap;
+        private static int _syncCoverScopeDepth;
+        private static int _syncCoverScopeEpoch;
+        private static int _coverEpoch;
+        private static int _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+        private static readonly Collider[] _coverClipsBuf = new Collider[16];
+        private static readonly Vector3[] _coverBoxCenters = new Vector3[6];
+        private static readonly Vector3[] _coverBoxExtents = new Vector3[6];
+        private static bool _coverBoxesInitialized;
+        private static int _coverThicknessBits;
+        private static int _coverProtrudeBits;
+
+        // Strictly synchronous, mutation-free cover cache scope: cleared on every scope exit and any epoch bump.
+        private static bool EnterSyncCoverScope(TacticalMap map)
+        {
+            if (map == null || !PerfFixes.IsOn(PerfFixes.BitAiTurbo) || Thread.CurrentThread.ManagedThreadId != _mainThreadId)
+                return false;
+
+            if (_syncCoverScopeDepth == 0)
+            {
+                _syncCoverEntries.Clear();
+                _syncCoverScopeMap = map;
+                _syncCoverScopeEpoch = Volatile.Read(ref _coverEpoch);
+            }
+            _syncCoverScopeDepth++;
+            return true;
+        }
+
+        private static void ExitSyncCoverScope()
+        {
+            _syncCoverScopeDepth--;
+            if (_syncCoverScopeDepth <= 0)
+            {
+                _syncCoverScopeDepth = 0;
+                _syncCoverEntries.Clear();
+                _syncCoverScopeMap = null;
+            }
+        }
+
+        internal static void BumpCoverEpoch()
+        {
+            Interlocked.Increment(ref _coverEpoch);
+            Interlocked.Increment(ref _coverInvalidations);
+        }
+
+        internal static void OnCoverMapLifecycle()
+        {
+            _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+            Interlocked.Increment(ref _coverEpoch);
+            Interlocked.Increment(ref _coverInvalidations);
+            _syncCoverEntries.Clear();
+            _syncCoverScopeMap = null;
+            _syncCoverScopeDepth = 0;
+            _activeOverwatches.Clear();
+            _overwatchSynced = false;
+        }
+
+        private static void EnsureCoverBoxes()
+        {
+            float thickness = TacticalMap.AABBThickness;
+            float protrude = TacticalMap.AABBProtrude;
+            int tBits = FloatToRawIntBits(thickness);
+            int pBits = FloatToRawIntBits(protrude);
+            if (_coverBoxesInitialized && tBits == _coverThicknessBits && pBits == _coverProtrudeBits)
+                return;
+
+            float y = 1.2f / 2f - thickness / 2f;
+            float y2 = 1.2f - thickness / 2f;
+            Vector3 size = new Vector3(protrude * 2f, thickness, thickness);
+            Bounds b0 = new Bounds(new Vector3(0.5f, y, thickness / 2f - 0.5f), size);
+            Bounds b1 = new Bounds(new Vector3(0.5f, y, 0f), size);
+            Bounds b2 = new Bounds(new Vector3(0.5f, y, (0f - thickness) / 2f + 0.5f), size);
+            Bounds b3 = new Bounds(new Vector3(0.5f, y2, thickness / 2f - 0.5f), size);
+            Bounds b4 = new Bounds(new Vector3(0.5f, y2, 0f), size);
+            Bounds b5 = new Bounds(new Vector3(0.5f, y2, (0f - thickness) / 2f + 0.5f), size);
+            _coverBoxCenters[0] = b0.center; _coverBoxExtents[0] = b0.extents;
+            _coverBoxCenters[1] = b1.center; _coverBoxExtents[1] = b1.extents;
+            _coverBoxCenters[2] = b2.center; _coverBoxExtents[2] = b2.extents;
+            _coverBoxCenters[3] = b3.center; _coverBoxExtents[3] = b3.extents;
+            _coverBoxCenters[4] = b4.center; _coverBoxExtents[4] = b4.extents;
+            _coverBoxCenters[5] = b5.center; _coverBoxExtents[5] = b5.extents;
+            _coverThicknessBits = tBits;
+            _coverProtrudeBits = pBits;
+            _coverBoxesInitialized = true;
+            Interlocked.Increment(ref _coverEpoch);
+        }
+
+        private static bool FastClipsWithCover(Vector3 center, Vector3 extents)
+        {
+            int count = Physics.OverlapBoxNonAlloc(center, extents, _coverClipsBuf, Quaternion.identity, UnityLayers.BlockingAll, QueryTriggerInteraction.Ignore);
+            bool hit = false;
+            for (int i = 0; i < count; i++)
+            {
+                Collider c = _coverClipsBuf[i];
+                _coverClipsBuf[i] = null;
+                // Live validity & tag/parent/SlidingDoor checks every call (no cross-frame instance-ID cache).
+                if (hit || c == null || !c.enabled || !c.gameObject.activeInHierarchy)
+                    continue;
+                Transform parent = c.transform.parent;
+                bool isIgnored = c.CompareTag("WindowPane")
+                    || c.GetComponent<SlidingDoor>() != null
+                    || (parent != null && parent.GetComponent<SlidingDoor>() != null);
+                if (!isIgnored)
+                    hit = true;
+            }
+            return hit;
+        }
+
+        internal static bool GetCoverInfoInDirectionPrefix(
+            TacticalMap __instance,
+            Vector3 groundPos,
+            Vector3 dir,
+            float actorHeight,
+            ref CoverInfo __result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitAiTurbo) || !TacticalMap.UseAABBCoverDetection)
+                return true;
+            if (Thread.CurrentThread.ManagedThreadId != _mainThreadId)
+                return true;
+
+            dir.y = 0f;
+            if (dir.x.IsZero() && dir.z.IsZero())
+            {
+                __result = CoverInfo.NoCover;
+                return false;
+            }
+            dir.Normalize();
+
+            EnsureCoverBoxes();
+
+            bool useCache = _syncCoverScopeDepth > 0 && ReferenceEquals(__instance, _syncCoverScopeMap);
+            CoverCacheKey key = default(CoverCacheKey);
+            if (useCache)
+            {
+                int epoch = Volatile.Read(ref _coverEpoch);
+                if (epoch != _syncCoverScopeEpoch)
+                {
+                    _syncCoverEntries.Clear();
+                    _syncCoverScopeEpoch = epoch;
+                }
+
+                key = new CoverCacheKey(groundPos, dir);
+                if (_syncCoverEntries.TryGetValue(key, out byte cached))
+                {
+                    _coverHits++;
+                    if (cached == (byte)CoverType.None)
+                    {
+                        __result = new CoverInfo
+                        {
+                            CoverType = CoverType.None,
+                            DirectionFromSource = dir
+                        };
+                    }
+                    else
+                    {
+                        __result = new CoverInfo
+                        {
+                            Hit = new RaycastHit
+                            {
+                                point = groundPos + new Vector3(0f, 0.3f, 0f),
+                                normal = Vector3.up
+                            },
+                            CoverType = (CoverType)cached,
+                            DirectionFromSource = dir
+                        };
+                    }
+                    return false;
+                }
+            }
+
+            _coverMisses++;
+            CoverType computed = CoverType.High;
+            for (int i = 0; i < 3; i++)
+            {
+                Vector3 bc = _coverBoxCenters[i];
+                Vector3 be = _coverBoxExtents[i];
+                Vector3 oc = new Vector3(
+                    groundPos.x + (bc.x * dir.x - bc.z * dir.z),
+                    groundPos.y + bc.y,
+                    groundPos.z + (bc.x * dir.z + bc.z * dir.x));
+                Vector3 oe = new Vector3(
+                    Mathf.Abs(be.x * dir.x - be.z * dir.z),
+                    be.y,
+                    Mathf.Abs(be.x * dir.z + be.z * dir.x));
+                if (!FastClipsWithCover(oc, oe))
+                {
+                    computed = CoverType.None;
+                    break;
+                }
+            }
+
+            if (computed != CoverType.None)
+            {
+                for (int j = 3; j < 6; j++)
+                {
+                    Vector3 bc = _coverBoxCenters[j];
+                    Vector3 be = _coverBoxExtents[j];
+                    Vector3 oc = new Vector3(
+                        groundPos.x + (bc.x * dir.x - bc.z * dir.z),
+                        groundPos.y + bc.y,
+                        groundPos.z + (bc.x * dir.z + bc.z * dir.x));
+                    Vector3 oe = new Vector3(
+                        Mathf.Abs(be.x * dir.x - be.z * dir.z),
+                        be.y,
+                        Mathf.Abs(be.x * dir.z + be.z * dir.x));
+                    if (!FastClipsWithCover(oc, oe))
+                    {
+                        computed = CoverType.Low;
+                        break;
+                    }
+                }
+            }
+
+            if (useCache && Volatile.Read(ref _coverEpoch) == _syncCoverScopeEpoch)
+            {
+                if (_syncCoverEntries.Count >= 4096)
+                    _syncCoverEntries.Clear();
+                _syncCoverEntries[key] = (byte)computed;
+            }
+
+            if (computed == CoverType.None)
+            {
+                __result = new CoverInfo
+                {
+                    CoverType = CoverType.None,
+                    DirectionFromSource = dir
+                };
+            }
+            else
+            {
+                __result = new CoverInfo
+                {
+                    Hit = new RaycastHit
+                    {
+                        point = groundPos + new Vector3(0f, 0.3f, 0f),
+                        normal = Vector3.up
+                    },
+                    CoverType = computed,
+                    DirectionFromSource = dir
+                };
+            }
+            return false;
+        }
+
+        // =====================================================================
+        // #12 Batch 1 (BitAiTurbo): TriggerOverwatch Priority.Low zero-overwatch fast exit
+        // =====================================================================
+        private static readonly HashSet<OverwatchStatus> _activeOverwatches = new HashSet<OverwatchStatus>();
+        private static bool _overwatchSynced;
+
+        internal static void OnOverwatchApplied(OverwatchStatus status)
+        {
+            if (status != null && status.Applied)
+                _activeOverwatches.Add(status);
+        }
+
+        internal static void OnOverwatchUnapplied(OverwatchStatus status)
+        {
+            if (status != null)
+                _activeOverwatches.Remove(status);
+        }
+
+        private static void CollectActorOverwatches(TacticalActor ta)
+        {
+            StatusComponent sc = ta != null ? ta.Status : null;
+            if (sc == null)
+                return;
+            List<Status> statuses = sc.Statuses;
+            int sCount = statuses.Count;
+            for (int j = 0; j < sCount; j++)
+            {
+                if (statuses[j] is OverwatchStatus ow)
+                    _activeOverwatches.Add(ow);
+            }
+        }
+
+        internal static bool TriggerOverwatchPrefix(TacticalLevelController __instance, TacticalActor target)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitAiTurbo))
+                return true;
+            if (__instance.OverwatchTarget != null)
+                return false;
+
+            if (!_overwatchSynced)
+            {
+                _activeOverwatches.Clear();
+                TacticalMap map = __instance.Map;
+                if (map != null)
+                {
+                    if (_baseMapActorsRef != null)
+                    {
+                        List<ActorComponent> actors = _baseMapActorsRef(map);
+                        int count = actors.Count;
+                        for (int i = 0; i < count; i++)
+                            CollectActorOverwatches(actors[i] as TacticalActor);
+                    }
+                    else
+                    {
+                        foreach (TacticalActor ta in map.GetActors<TacticalActor>())
+                            CollectActorOverwatches(ta);
+                    }
+                }
+                _overwatchSynced = true;
+            }
+
+            if (_activeOverwatches.Count == 0)
+            {
+                _owFastSkip++;
+                return false;
+            }
+            return true;
+        }
+
+        // =====================================================================
+        // #13 Batch 1 (BitAiTurbo): NodePath zero-alloc A* ([ThreadStatic] pooled scratch)
+        // =====================================================================
+        private struct FastNodeScore
+        {
+            public GraphNode Node;
+            public float Score;
+        }
+
+        private sealed class FastNodeScoreComparer : IComparer<FastNodeScore>
+        {
+            public int Compare(FastNodeScore a, FastNodeScore b) => a.Score.CompareTo(b.Score);
+        }
+
+        private static readonly FastNodeScoreComparer _fastNodeScoreComparer = new FastNodeScoreComparer();
+        [ThreadStatic] private static List<MinHeap<FastNodeScore>> _npFrontierPool;
+        [ThreadStatic] private static List<Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo>> _npVisitedPool;
+
+        private static MinHeap<FastNodeScore> RentFastFrontier()
+        {
+            List<MinHeap<FastNodeScore>> pool = _npFrontierPool;
+            if (pool != null && pool.Count > 0)
+            {
+                int last = pool.Count - 1;
+                MinHeap<FastNodeScore> heap = pool[last];
+                pool.RemoveAt(last);
+                return heap;
+            }
+            return new MinHeap<FastNodeScore>(64, _fastNodeScoreComparer);
+        }
+
+        private static void ReturnFastFrontier(MinHeap<FastNodeScore> heap)
+        {
+            heap.Clear();
+            List<MinHeap<FastNodeScore>> pool = _npFrontierPool;
+            if (pool == null)
+            {
+                pool = new List<MinHeap<FastNodeScore>>(4);
+                _npFrontierPool = pool;
+            }
+            if (pool.Count < 4)
+                pool.Add(heap);
+        }
+
+        private static Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo> RentFastVisited()
+        {
+            List<Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo>> pool = _npVisitedPool;
+            if (pool != null && pool.Count > 0)
+            {
+                int last = pool.Count - 1;
+                Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo> dict = pool[last];
+                pool.RemoveAt(last);
+                return dict;
+            }
+            return new Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo>(256);
+        }
+
+        private static void ReturnFastVisited(Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo> dict)
+        {
+            dict.Clear();
+            List<Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo>> pool = _npVisitedPool;
+            if (pool == null)
+            {
+                pool = new List<Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo>>(4);
+                _npVisitedPool = pool;
+            }
+            if (pool.Count < 4)
+                pool.Add(dict);
+        }
+
+        private static float ComputeFastEdgeCost(
+            GraphNode from,
+            GraphNode neighbour,
+            List<GraphNode.LinkTarget> links,
+            int linkCount,
+            NodeAreas areas,
+            NavAreas navAreas,
+            INavCostFactorFuncs costFactorFuncs)
+        {
+            // Exact match to GraphNode.GetMinimumDistanceLinkIndex (order + !(d >= nodeDist) NaN semantics).
+            float baseLen = (neighbour.Center - from.Center).magnitude;
+            float nodeDist = float.PositiveInfinity;
+            for (int j = 0; j < linkCount; j++)
+            {
+                GraphNode.LinkTarget other = links[j];
+                if (ReferenceEquals(other.Node, neighbour) && areas.Intersects(other.Link.Areas))
+                {
+                    float d = baseLen * other.Link.CostFactor;
+                    if (!(d >= nodeDist))
+                        nodeDist = d;
+                }
+            }
+
+            if (float.IsPositiveInfinity(nodeDist))
+                return nodeDist;
+
+            float factor = costFactorFuncs.CostFactorFunc(from.Center, neighbour.Center, navAreas);
+            float total = nodeDist * factor;
+            if (total < 0f || float.IsNaN(total) || float.IsInfinity(total))
+            {
+                Debug.LogError($"The cost between nodes {from} and {neighbour} is illegal: {total}. Clamping it to 1");
+                total = 1f;
+            }
+            return total;
+        }
+
+        private static void FastUpdateQuery(
+            Pathfinder<GraphNode>.NodeInfo currentNodeInfo,
+            GraphNode neighbour,
+            MinHeap<FastNodeScore> frontier,
+            Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo> visited,
+            float distanceToStart,
+            float heuristicDistance)
+        {
+            bool existed = true;
+            if (!visited.TryGetValue(neighbour, out Pathfinder<GraphNode>.NodeInfo info))
+            {
+                info = new Pathfinder<GraphNode>.NodeInfo
+                {
+                    Node = neighbour,
+                    DistanceToStart = float.MaxValue
+                };
+                existed = false;
+            }
+            if (distanceToStart < info.DistanceToStart)
+            {
+                info.Node = neighbour;
+                info.CameFromNodeInfo = currentNodeInfo;
+                info.DistanceToStart = distanceToStart;
+            }
+            if (!existed)
+            {
+                visited[neighbour] = info;
+                frontier.Push(new FastNodeScore
+                {
+                    Node = neighbour,
+                    Score = info.DistanceToStart + heuristicDistance
+                });
+            }
+        }
+
+        private static bool BacktraceFromVisited(
+            GraphNode startNode,
+            GraphNode endNode,
+            List<Pathfinder<GraphNode>.PathElement> outPath,
+            Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo> visited,
+            NodeAreas areas,
+            NodeObstacle obstacle)
+        {
+            outPath.Clear();
+            if (!visited.TryGetValue(endNode, out Pathfinder<GraphNode>.NodeInfo value))
+                return false;
+
+            int num = 0;
+            while (true)
+            {
+                outPath.Add(new Pathfinder<GraphNode>.PathElement
+                {
+                    Node = value.Node,
+                    CumulativeDistance = value.DistanceToStart
+                });
+                num++;
+                if (num > 4096)
+                {
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("\n\r=========================================================================");
+                    sb.AppendLine($"{num} iterations for a path backtrace is impossible in this game.");
+                    sb.AppendLine("StartNode.Pos=" + startNode + " | CurrentNode.Pos=" + value.Node + " | EndNode.Pos=" + endNode);
+                    if (startNode != null && value.Node != null)
+                    {
+                        sb.AppendLine($"StartNode.Graph.Version={startNode.Graph.Version} | CurrentNode.Graph.Version={value.Node.Graph.Version}");
+                        sb.AppendLine($"StartNode.Graph.Equals(CurrentNode.Graph) => {startNode.Graph.Equals(value.Node.Graph)}");
+                        sb.AppendLine($"StartNode.Graph.HashCode={startNode.GetHashCode()} | CurrentNode.Graph.HashCode={value.Node.GetHashCode()}");
+                    }
+                    sb.AppendLine("=========================================================================");
+                    throw new InvalidOperationException(sb.ToString());
+                }
+                if (value.Node.Equals(startNode))
+                    break;
+                value = value.CameFromNodeInfo;
+                if (value == null)
+                {
+                    outPath.Clear();
+                    return false;
+                }
+            }
+            outPath.Reverse();
+            outPath[0] = new Pathfinder<GraphNode>.PathElement
+            {
+                Node = outPath[0].Node,
+                CumulativeDistance = 0f
+            };
+            for (int i = 1; i < outPath.Count; i++)
+            {
+                float cumulativeDistance = outPath[i - 1].CumulativeDistance
+                    + outPath[i - 1].Node.GetDistance(outPath[i].Node, areas, GraphNode.AreasType.Effective, obstacle);
+                outPath[i] = new Pathfinder<GraphNode>.PathElement
+                {
+                    Node = outPath[i].Node,
+                    CumulativeDistance = cumulativeDistance
+                };
+            }
+            return true;
+        }
+
+        internal static bool NodePathFindAStarPathPrefix(
+            NodePath __instance,
+            GraphNode target,
+            List<GraphNode> goals,
+            List<Pathfinder<GraphNode>.PathElement> outPath,
+            ref bool __result)
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitAiTurbo))
+                return true;
+
+            NodePathSourceData src = __instance.SourceData;
+            if (src == null || src.Origin == null || outPath == null)
+                return true;
+
+            outPath.Clear();
+            if (target == null || goals == null || goals.Count == 0)
+            {
+                __result = false;
+                return false;
+            }
+
+            GraphNode origin = src.Origin;
+            Vector3 targetCenter = target.Center;
+            NodeAreas areas = src.Areas;
+            NavAreas navAreas = new NavAreas(areas.AreaMask);
+            NodeObstacle obstacle = src.ObstacleToIgnore;
+            float maxDistance = src.MaxDistance;
+            INavCostFactorFuncs costFactorFuncs = src.NavCostFactorFuncs;
+
+            MinHeap<FastNodeScore> frontier = RentFastFrontier();
+            Dictionary<GraphNode, Pathfinder<GraphNode>.NodeInfo> localVisited = RentFastVisited();
+            try
+            {
+                frontier.Push(new FastNodeScore { Node = origin, Score = (targetCenter - origin.Center).magnitude });
+                localVisited[origin] = new Pathfinder<GraphNode>.NodeInfo { Node = origin };
+
+                GraphNode found = null;
+                if (localVisited.ContainsKey(target))
+                {
+                    found = target;
+                }
+                else
+                {
+                    int goalCount = goals.Count;
+                    for (int i = 0; i < goalCount; i++)
+                    {
+                        if (localVisited.ContainsKey(goals[i]))
+                        {
+                            found = goals[i];
+                            break;
+                        }
+                    }
+                }
+
+                if (found == null)
+                {
+                    while (frontier.Count > 0)
+                    {
+                        GraphNode node = frontier.Pop().Node;
+                        Pathfinder<GraphNode>.NodeInfo nodeInfo = localVisited[node];
+                        List<GraphNode.LinkTarget> links = node.Links;
+                        int linkCount = links.Count;
+                        for (int i = 0; i < linkCount; i++)
+                        {
+                            GraphNode.LinkTarget lt = links[i];
+                            if (!areas.Intersects(lt.Link.Areas))
+                                continue;
+                            GraphNode neighbour = lt.Node;
+                            if (!areas.Intersects(neighbour.GetAreas(GraphNode.AreasType.Effective, obstacle)))
+                                continue;
+
+                            float newDist = nodeInfo.DistanceToStart + ComputeFastEdgeCost(
+                                node, neighbour, links, linkCount, areas, navAreas, costFactorFuncs);
+                            if (newDist <= maxDistance)
+                            {
+                                float heuristic = (targetCenter - neighbour.Center).magnitude;
+                                FastUpdateQuery(nodeInfo, neighbour, frontier, localVisited, newDist, heuristic);
+                            }
+                        }
+
+                        if (goals.Contains(node))
+                        {
+                            found = node;
+                            break;
+                        }
+                    }
+                }
+
+                Interlocked.Increment(ref _npAStarRuns);
+                __result = (found != null) && BacktraceFromVisited(origin, found, outPath, localVisited, areas, obstacle);
+                return false;
+            }
+            finally
+            {
+                ReturnFastFrontier(frontier);
+                ReturnFastVisited(localVisited);
+            }
+        }
+
+        // =====================================================================
+        // #14 Batch 1 (BitAiTurbo): aiTime=thinkMs/precalcMs/otherMs/turnMs telemetry
+        // =====================================================================
+        private sealed class TimedAiTurnEnumerator : IEnumerator<NextUpdate>
+        {
+            private readonly IEnumerator<NextUpdate> _inner;
+            private readonly System.Diagnostics.Stopwatch _sw;
+            private bool _started;
+            private bool _finished;
+
+            public TimedAiTurnEnumerator(IEnumerator<NextUpdate> inner)
+            {
+                _inner = inner;
+                _sw = new System.Diagnostics.Stopwatch();
+            }
+
+            public NextUpdate Current => _inner.Current;
+            object IEnumerator.Current => _inner.Current;
+
+            public bool MoveNext()
+            {
+                if (!_started)
+                {
+                    _started = true;
+                    Interlocked.Increment(ref _activeAiTurnDepth);
+                    _sw.Start();
+                }
+                bool hasMore;
+                try
+                {
+                    hasMore = _inner.MoveNext();
+                }
+                catch
+                {
+                    Finish();
+                    throw;
+                }
+                if (!hasMore)
+                    Finish();
+                return hasMore;
+            }
+
+            public void Reset() => _inner.Reset();
+
+            public void Dispose()
+            {
+                try
+                {
+                    _inner.Dispose();
+                }
+                finally
+                {
+                    Finish();
+                }
+            }
+
+            private void Finish()
+            {
+                if (!_finished)
+                {
+                    _finished = true;
+                    if (_started)
+                    {
+                        _sw.Stop();
+                        Interlocked.Decrement(ref _activeAiTurnDepth);
+                        Interlocked.Add(ref _aiTurnMs, _sw.ElapsedMilliseconds);
+                    }
+                }
+            }
+        }
+
+        private sealed class TimedPrecalcEnumerator : IEnumerator<NextUpdate>
+        {
+            private readonly IEnumerator<NextUpdate> _inner;
+            private readonly System.Diagnostics.Stopwatch _sw;
+            private bool _started;
+            private bool _finished;
+
+            public TimedPrecalcEnumerator(IEnumerator<NextUpdate> inner)
+            {
+                _inner = inner;
+                _sw = new System.Diagnostics.Stopwatch();
+            }
+
+            public NextUpdate Current => _inner.Current;
+            object IEnumerator.Current => _inner.Current;
+
+            public bool MoveNext()
+            {
+                if (!_started)
+                {
+                    _started = true;
+                    _sw.Start();
+                }
+                bool hasMore;
+                try
+                {
+                    hasMore = _inner.MoveNext();
+                }
+                catch
+                {
+                    Finish();
+                    throw;
+                }
+                if (!hasMore)
+                    Finish();
+                return hasMore;
+            }
+
+            public void Reset() => _inner.Reset();
+
+            public void Dispose()
+            {
+                try
+                {
+                    _inner.Dispose();
+                }
+                finally
+                {
+                    Finish();
+                }
+            }
+
+            private void Finish()
+            {
+                if (!_finished)
+                {
+                    _finished = true;
+                    if (_started)
+                    {
+                        _sw.Stop();
+                        long ms = _sw.ElapsedMilliseconds;
+                        Interlocked.Add(ref _aiPrecalcWaitMs, ms);
+                        Interlocked.Add(ref _aiEvalPrecalcMs, ms);
+                    }
+                }
+            }
+        }
+
+        private static bool IsMp2ClientHoldEnumerator(IEnumerator<NextUpdate> enumerator)
+        {
+            if (enumerator == null)
+                return false;
+            string fullName = enumerator.GetType().FullName;
+            return fullName != null
+                && (fullName.IndexOf("HoldUntilHostHandsOn", StringComparison.Ordinal) >= 0
+                    || fullName.IndexOf("ClientAiGate", StringComparison.Ordinal) >= 0);
+        }
+
+        internal static void AiFactionTimeStartPostfix()
+        {
+            if (Volatile.Read(ref _activeAiTurnDepth) > 0)
+                Interlocked.Exchange(ref _aiEvalPrecalcMs, 0L);
+        }
+
+        internal static void AiFactionTimeStopPostfix(AIFaction __instance)
+        {
+            if (__instance == null || Volatile.Read(ref _activeAiTurnDepth) <= 0)
+                return;
+
+            long totalEvalMs = __instance.TotalTimeElapsedMS;
+            long precalcMs = Interlocked.Exchange(ref _aiEvalPrecalcMs, 0L);
+            long thinkMs = totalEvalMs > precalcMs ? (totalEvalMs - precalcMs) : 0L;
+            Interlocked.Add(ref _aiThinkMs, thinkMs);
+        }
+
+        internal static void TacticalFactionAiUpdateCrtPostfix(ref IEnumerator<NextUpdate> __result)
+        {
+            if (__result != null && !IsMp2ClientHoldEnumerator(__result))
+                __result = new TimedAiTurnEnumerator(__result);
+        }
     }
 
     // =========================================================================
@@ -1707,23 +3170,26 @@ namespace Renderforge
     [HarmonyPatch(
         typeof(TacticalFactionVision),
         nameof(TacticalFactionVision.CheckVisibleLineBetweenActors),
-        new[] { typeof(TacticalActorBase), typeof(Vector3), typeof(TacticalActorBase), typeof(bool), typeof(Vector3?), typeof(float), typeof(PhysicsCast) })]
+        new[] { typeof(TacticalActorBase), typeof(Vector3), typeof(TacticalActorBase), typeof(bool), typeof(float), typeof(Vector3?), typeof(float), typeof(PhysicsCast) })]
     internal static class PerfAiBoost_TacticalFactionVision_CheckVisibleLineBetweenActors_Patch
     {
         static bool Prepare() => AccessTools.Method(
             typeof(TacticalFactionVision),
             nameof(TacticalFactionVision.CheckVisibleLineBetweenActors),
-            new[] { typeof(TacticalActorBase), typeof(Vector3), typeof(TacticalActorBase), typeof(bool), typeof(Vector3?), typeof(float), typeof(PhysicsCast) }) != null;
+            new[] { typeof(TacticalActorBase), typeof(Vector3), typeof(TacticalActorBase), typeof(bool), typeof(float), typeof(Vector3?), typeof(float), typeof(PhysicsCast) }) != null;
 
         static bool Prefix(
             TacticalActorBase fromActor,
             Vector3 fromActorPos,
             TacticalActorBase toActor,
             bool checkAllPoints,
+            float basePerceptionRange,
             Vector3? otherPos,
             float rangeMultiplier,
+            PhysicsCast visibilityCast,
             ref bool __result) =>
-            PerfAiBoost.CheckVisibleLineBetweenActorsPrefix(fromActor, fromActorPos, toActor, checkAllPoints, otherPos, rangeMultiplier, ref __result);
+            PerfAiBoost.CheckVisibleLineBetweenActors8Prefix(
+                fromActor, fromActorPos, toActor, checkAllPoints, basePerceptionRange, otherPos, rangeMultiplier, visibilityCast, ref __result);
     }
 
     [HarmonyPatch(typeof(TiledNav), nameof(TiledNav.CalculatePath), new[] { typeof(NavMeshPathRequest) })]
@@ -1823,5 +3289,159 @@ namespace Renderforge
     {
         static bool Prepare() => PerfAiBoost.InitSupportStructBridge();
         static bool Prefix() => PerfAiBoost.SupportStructTickPrefix();
+    }
+
+    // -------------------------------------------------------------------------
+    // Batch 1 (BitAiTurbo) Harmony patch entries
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(AISafePositionConsideration), nameof(AISafePositionConsideration.Evaluate), new[] { typeof(IAIActor), typeof(IAITarget), typeof(object) })]
+    internal static class PerfAiBoost_AISafePositionConsideration_Evaluate_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(AISafePositionConsideration), nameof(AISafePositionConsideration.Evaluate), new[] { typeof(IAIActor), typeof(IAITarget), typeof(object) }) != null;
+
+        static bool Prefix(AISafePositionConsideration __instance, IAIActor actor, IAITarget target, ref float __result) =>
+            PerfAiBoost.SafePositionEvaluatePrefix(__instance, actor, target, ref __result);
+    }
+
+    [HarmonyPatch(typeof(AIUtil), nameof(AIUtil.GetShootTargetsWithScores), new[] { typeof(Weapon), typeof(TacticalAbilityTarget), typeof(Vector3) })]
+    internal static class PerfAiBoost_AIUtil_GetShootTargetsWithScores_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(AIUtil), nameof(AIUtil.GetShootTargetsWithScores), new[] { typeof(Weapon), typeof(TacticalAbilityTarget), typeof(Vector3) }) != null;
+
+        static bool Prefix(Weapon weapon, TacticalAbilityTarget target, Vector3 shooterPosition, ref List<KeyValuePair<TacticalAbilityTarget, float>> __result) =>
+            PerfAiBoost.GetShootTargetsWithScoresPrefix(weapon, target, shooterPosition, ref __result);
+    }
+
+    [HarmonyPatch(typeof(AIAbilityDisabledStateConsideration), nameof(AIAbilityDisabledStateConsideration.Evaluate), new[] { typeof(IAIActor), typeof(IAITarget), typeof(object) })]
+    internal static class PerfAiBoost_AIAbilityDisabledStateConsideration_Evaluate_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(AIAbilityDisabledStateConsideration), nameof(AIAbilityDisabledStateConsideration.Evaluate), new[] { typeof(IAIActor), typeof(IAITarget), typeof(object) }) != null;
+
+        // Low priority so TFTV's heal Prefix (TFTVAIClassSkills) runs first.
+        [HarmonyPriority(Priority.Low)]
+        static bool Prefix(AIAbilityDisabledStateConsideration __instance, IAIActor actor, IAITarget target, ref float __result) =>
+            PerfAiBoost.DisabledStateEvaluatePrefix(__instance, actor, target, ref __result);
+    }
+
+    [HarmonyPatch(typeof(MoveAbility), nameof(MoveAbility.CacheTargetsDataInRangeAsync), new[] { typeof(TacticalPathRequest), typeof(float) })]
+    internal static class PerfAiBoost_MoveAbility_CacheTargetsDataInRangeAsync_Patch
+    {
+        static bool Prepare() => PerfAiBoost.InitMoveAsyncBridge();
+
+        static bool Prefix(MoveAbility __instance, TacticalPathRequest pathRequest, float range, ref IEnumerator<NextUpdate> __result) =>
+            PerfAiBoost.MoveCacheTargetsAsyncPrefix(__instance, pathRequest, range, ref __result);
+
+        static void Postfix(ref IEnumerator<NextUpdate> __result) =>
+            PerfAiBoost.MoveCacheTargetsAsyncPostfix(ref __result);
+    }
+
+    [HarmonyPatch(typeof(TacticalMap), nameof(TacticalMap.GetCoverInfoInDirection), new[] { typeof(Vector3), typeof(Vector3), typeof(float) })]
+    internal static class PerfAiBoost_TacticalMap_GetCoverInfoInDirection_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacticalMap), nameof(TacticalMap.GetCoverInfoInDirection), new[] { typeof(Vector3), typeof(Vector3), typeof(float) }) != null;
+
+        static bool Prefix(TacticalMap __instance, Vector3 groundPos, Vector3 dir, float actorHeight, ref CoverInfo __result) =>
+            PerfAiBoost.GetCoverInfoInDirectionPrefix(__instance, groundPos, dir, actorHeight, ref __result);
+    }
+
+    [HarmonyPatch(typeof(TacticalMap), nameof(TacticalMap.RequestMapUpdate), new[] { typeof(TacticalMap.MapUpdateRequest) })]
+    internal static class PerfAiBoost_TacticalMap_RequestMapUpdate_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacticalMap), nameof(TacticalMap.RequestMapUpdate), new[] { typeof(TacticalMap.MapUpdateRequest) }) != null;
+        static void Postfix() => PerfAiBoost.BumpCoverEpoch();
+    }
+
+    [HarmonyPatch(typeof(TacticalMap), nameof(TacticalMap.InitMap))]
+    internal static class PerfAiBoost_TacticalMap_InitMap_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacticalMap), nameof(TacticalMap.InitMap)) != null;
+        static void Postfix() => PerfAiBoost.OnCoverMapLifecycle();
+    }
+
+    [HarmonyPatch(typeof(TacticalMap), nameof(TacticalMap.CleanupMap))]
+    internal static class PerfAiBoost_TacticalMap_CleanupMap_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacticalMap), nameof(TacticalMap.CleanupMap)) != null;
+        static void Postfix() => PerfAiBoost.OnCoverMapLifecycle();
+    }
+
+    [HarmonyPatch(typeof(TacticalNavLinkCreator), nameof(TacticalNavLinkCreator.UpdateNavLinks), new[] { typeof(Bounds) })]
+    internal static class PerfAiBoost_TacticalNavLinkCreator_UpdateNavLinks_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacticalNavLinkCreator), nameof(TacticalNavLinkCreator.UpdateNavLinks), new[] { typeof(Bounds) }) != null;
+        static void Postfix() => PerfAiBoost.BumpCoverEpoch();
+    }
+
+    [HarmonyPatch(typeof(SupportStruct), nameof(SupportStruct.RegisterDamaged), new[] { typeof(Bounds) })]
+    internal static class PerfAiBoost_SupportStruct_RegisterDamaged_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(SupportStruct), nameof(SupportStruct.RegisterDamaged), new[] { typeof(Bounds) }) != null;
+        static void Prefix() => PerfAiBoost.BumpCoverEpoch();
+    }
+
+    [HarmonyPatch(typeof(TacSituationCache), nameof(TacSituationCache.Invalidate))]
+    internal static class PerfAiBoost_TacSituationCache_Invalidate_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacSituationCache), nameof(TacSituationCache.Invalidate)) != null;
+
+        static void Postfix()
+        {
+            PerfAiBoost.BumpCoverEpoch();
+        }
+    }
+
+    [HarmonyPatch(typeof(OverwatchStatus), nameof(OverwatchStatus.OnApply), new[] { typeof(StatusComponent) })]
+    internal static class PerfAiBoost_OverwatchStatus_OnApply_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(OverwatchStatus), nameof(OverwatchStatus.OnApply), new[] { typeof(StatusComponent) }) != null;
+        static void Postfix(OverwatchStatus __instance) => PerfAiBoost.OnOverwatchApplied(__instance);
+    }
+
+    [HarmonyPatch(typeof(OverwatchStatus), nameof(OverwatchStatus.OnUnapply))]
+    internal static class PerfAiBoost_OverwatchStatus_OnUnapply_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(OverwatchStatus), nameof(OverwatchStatus.OnUnapply)) != null;
+        static void Postfix(OverwatchStatus __instance) => PerfAiBoost.OnOverwatchUnapplied(__instance);
+    }
+
+    [HarmonyPatch(typeof(TacticalLevelController), nameof(TacticalLevelController.TriggerOverwatch), new[] { typeof(TacticalActor) })]
+    internal static class PerfAiBoost_TacticalLevelController_TriggerOverwatch_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacticalLevelController), nameof(TacticalLevelController.TriggerOverwatch), new[] { typeof(TacticalActor) }) != null;
+
+        // Low priority so TFTV DrillsHarmony MarkedWatch Prefix runs first.
+        [HarmonyPriority(Priority.Low)]
+        static bool Prefix(TacticalLevelController __instance, TacticalActor target) =>
+            PerfAiBoost.TriggerOverwatchPrefix(__instance, target);
+    }
+
+    [HarmonyPatch(typeof(NodePath), nameof(NodePath.FindAStarPath), new[] { typeof(GraphNode), typeof(List<GraphNode>), typeof(List<Pathfinder<GraphNode>.PathElement>) })]
+    internal static class PerfAiBoost_NodePath_FindAStarPath_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(NodePath), nameof(NodePath.FindAStarPath), new[] { typeof(GraphNode), typeof(List<GraphNode>), typeof(List<Pathfinder<GraphNode>.PathElement>) }) != null;
+        static bool Prefix(NodePath __instance, GraphNode target, List<GraphNode> goals, List<Pathfinder<GraphNode>.PathElement> outPath, ref bool __result) =>
+            PerfAiBoost.NodePathFindAStarPathPrefix(__instance, target, goals, outPath, ref __result);
+    }
+
+    [HarmonyPatch(typeof(AIFaction), nameof(AIFaction.TimeStart))]
+    internal static class PerfAiBoost_AIFaction_TimeStart_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(AIFaction), nameof(AIFaction.TimeStart)) != null;
+        static void Postfix() => PerfAiBoost.AiFactionTimeStartPostfix();
+    }
+
+    [HarmonyPatch(typeof(AIFaction), nameof(AIFaction.TimeStop))]
+    internal static class PerfAiBoost_AIFaction_TimeStop_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(AIFaction), nameof(AIFaction.TimeStop)) != null;
+        static void Postfix(AIFaction __instance) => PerfAiBoost.AiFactionTimeStopPostfix(__instance);
+    }
+
+    [HarmonyPatch(typeof(TacticalFaction), "AIUpdateCrt")]
+    internal static class PerfAiBoost_TacticalFaction_AIUpdateCrt_Patch
+    {
+        static bool Prepare() => AccessTools.Method(typeof(TacticalFaction), "AIUpdateCrt") != null;
+        static void Postfix(ref IEnumerator<NextUpdate> __result) => PerfAiBoost.TacticalFactionAiUpdateCrtPostfix(ref __result);
     }
 }
