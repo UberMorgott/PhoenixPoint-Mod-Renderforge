@@ -25,6 +25,7 @@ namespace Renderforge
         {
             public MaterialDecalsCamera Mdc;
             public Camera Cam;
+            public bool DepthNormalsAdded;
         }
 
         private struct SavedLightShadow
@@ -205,6 +206,31 @@ namespace Renderforge
             return decals != null && decals.Count > 0;
         }
 
+        private static bool UsesClassicDynamicDecals()
+        {
+            if (!DynamicDecals.Initialized) return false;
+            DynamicDecals sys = DynamicDecals.System;
+            return sys != null && sys.Settings != null && sys.Settings.Replacement == ShaderReplacementType.Mobile;
+        }
+
+        private static int FindSuppressedDecalCamIndex(Camera cam)
+        {
+            for (int i = SuppressedDecalCams.Count - 1; i >= 0; i--)
+            {
+                SuppressedDecalCam entry = SuppressedDecalCams[i];
+                if (!entry.Mdc || !entry.Cam)
+                {
+                    SuppressedDecalCams.RemoveAt(i);
+                    continue;
+                }
+                if (ReferenceEquals(entry.Cam, cam))
+                    return i;
+            }
+            if (SuppressedDecalCams.Count == 0)
+                UnsubscribeCameraHooks();
+            return -1;
+        }
+
         private static void SubscribeCameraHooks()
         {
             if (_cameraHooksSubscribed) return;
@@ -232,7 +258,7 @@ namespace Renderforge
             SuppressedDecalCams.Clear();
         }
 
-        private static void SuppressMaterialDecalsCamera(MaterialDecalsCamera mdc)
+        private static void SuppressMaterialDecalsCamera(MaterialDecalsCamera mdc, bool depthNormalsAdded)
         {
             if (!mdc || !MaterialDecalsReady) return;
             Camera cam = MdcCameraRef(mdc);
@@ -250,9 +276,10 @@ namespace Renderforge
                 }
                 if (ReferenceEquals(entry.Mdc, mdc))
                 {
-                    if (!ReferenceEquals(entry.Cam, cam))
+                    if (!ReferenceEquals(entry.Cam, cam) || (depthNormalsAdded && !entry.DepthNormalsAdded))
                     {
                         entry.Cam = cam;
+                        if (depthNormalsAdded) entry.DepthNormalsAdded = true;
                         SuppressedDecalCams[i] = entry;
                     }
                     found = true;
@@ -260,7 +287,12 @@ namespace Renderforge
             }
             if (!found)
             {
-                SuppressedDecalCams.Add(new SuppressedDecalCam { Mdc = mdc, Cam = cam });
+                SuppressedDecalCams.Add(new SuppressedDecalCam
+                {
+                    Mdc = mdc,
+                    Cam = cam,
+                    DepthNormalsAdded = depthNormalsAdded
+                });
             }
 
             // Disabling the MonoBehaviour removes it from Unity's OnRenderImage chain (eliminates intermediate RT + Blit).
@@ -271,14 +303,14 @@ namespace Renderforge
         internal static void HandleMaterialDecalsStartPostfix(MaterialDecalsCamera mdc)
         {
             if (!PerfFixes.IsOn(PerfFixes.BitGpuBoost)) return;
-            SuppressMaterialDecalsCamera(mdc);
+            SuppressMaterialDecalsCamera(mdc, depthNormalsAdded: false);
         }
 
         internal static bool HandleMaterialDecalsOnRenderImagePrefix(MaterialDecalsCamera mdc)
         {
             if (!PerfFixes.IsOn(PerfFixes.BitGpuBoost)) return true;
             // Suppress for all subsequent frames, but let this single transition frame finish its Blit so it never flashes black.
-            SuppressMaterialDecalsCamera(mdc);
+            SuppressMaterialDecalsCamera(mdc, depthNormalsAdded: true);
             return true;
         }
 
@@ -310,6 +342,11 @@ namespace Renderforge
                 }
 
                 cam.depthTextureMode |= DepthTextureMode.DepthNormals;
+                if (!entry.DepthNormalsAdded)
+                {
+                    entry.DepthNormalsAdded = true;
+                    SuppressedDecalCams[i] = entry;
+                }
                 if (entry.Mdc.enableCameraIntersectionMesh)
                 {
                     foreach (MaterialDecalComponent decal in decals)
@@ -342,6 +379,11 @@ namespace Renderforge
                 if (decals == null || decals.Count == 0) return;
 
                 cam.depthTextureMode |= DepthTextureMode.DepthNormals;
+                if (!entry.DepthNormalsAdded)
+                {
+                    entry.DepthNormalsAdded = true;
+                    SuppressedDecalCams[i] = entry;
+                }
                 Matrix4x4 camToWorld = cam.cameraToWorldMatrix;
                 if (MdcMatrixRef != null) MdcMatrixRef(entry.Mdc) = camToWorld;
                 Shader.SetGlobalMatrix(IdCamToWorld, camToWorld);
@@ -437,23 +479,37 @@ namespace Renderforge
             bool stripSao)
         {
             _stripSaoDepthNormals = false;
-            if (!stripSao || !PerfFixes.IsOn(PerfFixes.BitGpuBoost) || layer == null || context == null)
+            if (!PerfFixes.IsOn(PerfFixes.BitGpuBoost) || layer == null || context == null)
                 return;
 
             Camera cam = context.camera;
             if (cam == null) return;
 
-            // Only strip DepthNormals when no other PostProcess effect or active MaterialDecals requested it;
-            // never overwrite other camera flags (Forward/Classic DynamicDecals, DlssDriver Depth|MotionVectors, etc.).
+            int suppressedIndex = FindSuppressedDecalCamIndex(cam);
+            bool suppressedMdcForThisCamera = suppressedIndex >= 0 && SuppressedDecalCams[suppressedIndex].DepthNormalsAdded;
+            if (!stripSao && !suppressedMdcForThisCamera)
+                return;
+
+            // Only strip DepthNormals on Deferred cameras when no PostProcess effect, active MaterialDecals,
+            // or Mobile/Classic DynamicDecals needs it; never disturb other camera flags or third-party consumers.
+            if (cam.actualRenderingPath != RenderingPath.DeferredShading)
+                return;
             if ((layer.cameraDepthFlags & DepthTextureMode.DepthNormals) != 0)
                 return;
-            if (HasActiveMaterialDecals())
+            if (HasActiveMaterialDecals() || UsesClassicDynamicDecals())
                 return;
 
             if ((cam.depthTextureMode & DepthTextureMode.DepthNormals) != 0)
             {
                 cam.depthTextureMode &= ~DepthTextureMode.DepthNormals;
                 _staleDepthFlagsCleared++;
+            }
+
+            if (suppressedMdcForThisCamera)
+            {
+                SuppressedDecalCam entry = SuppressedDecalCams[suppressedIndex];
+                entry.DepthNormalsAdded = false;
+                SuppressedDecalCams[suppressedIndex] = entry;
             }
         }
 

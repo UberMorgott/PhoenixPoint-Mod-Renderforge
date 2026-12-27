@@ -308,7 +308,7 @@ namespace Renderforge
 
         public override void OnLevelStart(Level level)
         {
-            PerfFixes.Reset();
+            PerfFixes.OnSceneChange();
             GeoMarkerOverlay.ResetFailure();
             Overlay.RefreshFont();
             DlssDriver.Instance?.Resume();
@@ -322,9 +322,9 @@ namespace Renderforge
 
         /// <summary>Release before the level's camera goes away (also a passthrough generation kept alive by sharpen/LUT/grade);
         /// the next OnLevelStart lifts the suspension (Resume) and re-attaches.</summary>
-        public override void OnLevelEnd(Level level) { FlushConfig(); PerfFixes.Reset(); DlssDriver.Instance?.Suspend(); }   // flush: a debounced write must not straddle the level switch
+        public override void OnLevelEnd(Level level) { FlushConfig(); PerfFixes.OnSceneChange(); DlssDriver.Instance?.Suspend(); }   // flush: a debounced write must not straddle the level switch
 
-        private static void OnSceneUnloaded(Scene scene) => PerfFixes.Reset();
+        private static void OnSceneUnloaded(Scene scene) => PerfFixes.OnSceneChange();
 
         public override void OnConfigChanged()
         {

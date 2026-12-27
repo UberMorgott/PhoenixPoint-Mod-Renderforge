@@ -13,6 +13,7 @@ using Base.Core;
 using Base.Defs;
 using Base.Levels;
 using Base.Platforms;
+using Base.Serialization;
 using Base.Serialization.General;
 using Base.Serialization.Streams;
 using Base.Utils;
@@ -829,6 +830,13 @@ namespace Renderforge
         private static readonly FieldInfo _sectionEndPosField =
             _binSectionDataType != null ? AccessTools.Field(_binSectionDataType, "EndPos") : null;
 
+        private static readonly MethodInfo _stockValidateSerializedObjectMethod = AccessTools.Method(
+            typeof(SerializationComponent),
+            "OnValidateSerializedObject",
+            new[] { typeof(object), typeof(Type), typeof(MemberInfo) });
+
+        private static Serializer.ValidateSerializedObjectHandler _verifiedStockValidator;
+
         private static readonly byte[] _bulkWriteScratch = new byte[BulkChunkPairs * 2];
         private static bool _inBulkWrite;
 
@@ -855,6 +863,27 @@ namespace Renderforge
             return false;
         }
 
+        private static bool IsStockOrNullValidator(Serializer.ValidateSerializedObjectHandler handler)
+        {
+            if (handler == null)
+                return true;
+            if (ReferenceEquals(handler, _verifiedStockValidator))
+                return true;
+            if (_stockValidateSerializedObjectMethod == null)
+                return false;
+            // Stock SerializationComponent.OnValidateSerializedObject only checks destroyed UnityEngine.Object
+            // instances, which is a guaranteed no-op for byte elements; fall back to vanilla if any custom subscriber exists.
+            if (handler.Method != _stockValidateSerializedObjectMethod || !(handler.Target is SerializationComponent))
+                return false;
+            Delegate[] invocationList = handler.GetInvocationList();
+            if (invocationList == null || invocationList.Length != 1)
+                return false;
+            if (invocationList[0].Method != _stockValidateSerializedObjectMethod || !(invocationList[0].Target is SerializationComponent))
+                return false;
+            _verifiedStockValidator = handler;
+            return true;
+        }
+
         internal static bool HandleWriteCollectionPrefix(
             SerializationType serializationType,
             object o,
@@ -869,7 +898,9 @@ namespace Renderforge
                 return true;
             if (!serializationType.ElementType.IsBasic || !serializationType.ElementType.IsEmbedded)
                 return true;
-            if (writer.Serializer.ValidateSerializedObject != null || HasAnyCallback(serializationType.ElementType))
+            if (writer.Serializer == null
+                || !IsStockOrNullValidator(writer.Serializer.ValidateSerializedObject)
+                || HasAnyCallback(serializationType.ElementType))
                 return true;
 
             BinWriteStream binWrite = writer.WriteStream as BinWriteStream;
@@ -1538,11 +1569,30 @@ namespace Renderforge
         // =====================================================================
         // Reset & Stats
         // =====================================================================
+        internal static void OnSceneChange()
+        {
+            if (!PerfFixes.IsOn(PerfFixes.BitLoadBoost))
+            {
+                Reset();
+                return;
+            }
+
+            // Keep _retainedGeoLoader and _suppressGeoRetain alive across direct Geo -> Tac -> Geo transitions;
+            // they are released on Reset(), Menu/Summary transition, or after GeoLevelController.OnLevelLoaded reuses them.
+            ResetTransient();
+        }
+
         internal static void Reset()
         {
-            RestoreBackgroundPriority();
             ReleaseRetainedGeoLoader();
             _suppressGeoRetain = false;
+            _verifiedStockValidator = null;
+            ResetTransient();
+        }
+
+        private static void ResetTransient()
+        {
+            RestoreBackgroundPriority();
             ClearGzipCache();
             _defCaches = new ConditionalWeakTable<DefRepository, DefRepoCache>();
             _cachedNavLinksParent = null;

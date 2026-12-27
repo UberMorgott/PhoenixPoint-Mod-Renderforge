@@ -33,6 +33,18 @@ namespace Renderforge
 
         internal static void Reset()
         {
+            ResetCore();
+            PerfLoadBoost.Reset();
+        }
+
+        internal static void OnSceneChange()
+        {
+            ResetCore();
+            PerfLoadBoost.OnSceneChange();
+        }
+
+        private static void ResetCore()
+        {
             PerfRender.Reset();
             PerfTactical.Reset();
             PerfUiGeo.Reset();
@@ -40,7 +52,6 @@ namespace Renderforge
             PerfGcTactical.Reset();
             PerfGcGeoscape.Reset();
             PerfGpuBoost.Reset();
-            PerfLoadBoost.Reset();
             PerfAiBoost.Reset();
         }
 
