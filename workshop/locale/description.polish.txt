@@ -6,7 +6,7 @@
 [list]
 [*][b]Optymalizacje wydajności:[/b] przełącznik na żywo bez utraty jakości obrazu. Eliminuje przycięcia GC w taktyce, na Geoscape i w UI, przyspiesza tury SI oraz ładowanie; pełna zgodność z TFTV i Multiplayer.
 [*][b]Szybki start i pamięć podręczna SSD zapisów:[/b] [i]Pomiń filmy wstępne[/i] omija ~9.5s niepomijalnej blokady startowej i ~96s przerywników, czysto ustępując TFTV. Trwały cache SSD z sumą kontrolną przyspiesza skanowanie ręcznych zapisów [code].zsav[/code].
-[*][b]Opcjonalne ustawienia 4K i ~90+ poprawek:[/b] [i]Kaskady cieni[/i] (Vanilla / Two), [i]Szybki Bloom[/i] (Off / On) oraz ~90+ poprawek w D3D11/D3D12, FG, cyklu życia UI i kluczowych ścieżkach silnika.
+[*][b]Opcje 4K i szlify:[/b] [i]Kaskady cieni[/i] (Vanilla / Two), [i]Szybki Bloom[/i] (Off / On), ponad 50 poprawek silnika, GC, SI i ładowania bazowego Phoenix Point oraz poprawki stabilności skalowania/FG/UI w Renderforge.
 [*][b]Zaktualizowane SDK:[/b] NVIDIA DLSS 310.9.16, Streamline 2.14.16 (DLSS-G 310.9.16), NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2), Intel XeSS 3.0.2.
 [/list]
 
@@ -47,7 +47,7 @@
 
 [h1]Jak używać[/h1]
 [list=1]
-[*]Włącz Renderforge w Mods i uruchom grę ponownie (aktualizacja może wymagać kolejnego restartu).
+[*]Włącz Renderforge w Mods i uruchom grę ponownie.
 [*]Options > Graphics: renderer, skaler, jakość, FG, ostrość, filtry, suwaki i jakość grafiki.
 [*]Options > Screen: limit FPS i Pixel-perfect UI. Mods > Renderforge: optymalizacje, pomijanie filmów wstępnych, Kaskady cieni, Szybki Bloom, nakładka i skróty.
 [*]Wszystko działa od razu poza rendererem (wybierz, Apply, restart) i pomijaniem intro (następny start). Nieobsługiwane opcje są wyszarzone.

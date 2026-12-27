@@ -6,7 +6,7 @@
 [list]
 [*][b]性能优化：[/b]即时开关且画质零损失。消除战术、全球地图与界面的 GC 卡顿，加速 AI 回合和加载；完全兼容 TFTV 与 Multiplayer。
 [*][b]快速启动与 SSD 存档缓存：[/b][i]跳过开场动画[/i]可绕过原版约 9.5 秒不可跳过的开场锁与约 96 秒启动动画，启用 TFTV 时自动让渡。带校验的持久化 SSD 缓存大幅加速手动 [code].zsav[/code] 存档扫描。
-[*][b]4K 可选性能项与 90+ 项修复：[/b]新增[i]阴影级联[/i]（Vanilla / Two）与[i]快速泛光[/i]（Off / On），并修复原生 D3D11/D3D12、帧生成、UI 生命周期及原版引擎热点路径中的约 90+ 个问题。
+[*][b]4K 可选性能项与稳定性打磨：[/b]新增[i]阴影级联[/i]（Vanilla / Two）与[i]快速泛光[/i]（Off / On），修复 50+ 处原版 Phoenix Point 引擎、GC、AI 与加载瓶颈，并打磨 Renderforge 超分辨率/帧生成/UI 稳定性。
 [*][b]厂商 SDK 升级：[/b]NVIDIA DLSS 310.9.16、Streamline 2.14.16（DLSS-G 310.9.16）、NIS 1.0.3、AMD FidelityFX 2.4.0（FSR 4.1.2 / FG 4.0.2）、Intel XeSS 3.0.2。
 [/list]
 
@@ -47,7 +47,7 @@
 
 [h1]使用方法[/h1]
 [list=1]
-[*]在 Mods 中启用 Renderforge 并重启一次（更新后可能需要再次重启）。
+[*]在 Mods 中启用 Renderforge 并重启一次。
 [*]Options > Graphics：渲染器、超分辨率、质量、帧生成、锐度、滤镜、滑块和画质设置。
 [*]Options > Screen：FPS 上限和 Pixel-perfect UI。Mods > Renderforge：性能优化、跳过开场动画、阴影级联、快速泛光、浮层和快捷键。
 [*]除渲染器（选择、Apply 并重启）与跳过开场动画（下次启动生效）外均即时生效。不支持项变灰。

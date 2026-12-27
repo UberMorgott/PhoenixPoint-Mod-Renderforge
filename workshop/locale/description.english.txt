@@ -6,7 +6,7 @@
 [list]
 [*][b]Performance Fixes:[/b] live toggle with lossless visual parity. Eliminates GC stutters across tactical, Geoscape and UI, accelerates AI turns and loading, and is TFTV & Multiplayer compatible.
 [*][b]Fast-Boot & SSD Save Cache:[/b] [i]Skip intro movies[/i] bypasses vanilla's ~9.5s unskippable intro lock and ~96s startup cinematics, cleanly deferring to TFTV when active. Persistent checksummed SSD cache accelerates manual [code].zsav[/code] save scanning.
-[*][b]Opt-In 4K Knobs & 90+ Fixes:[/b] new [i]Shadow cascades[/i] (Vanilla / Two) and [i]Fast bloom[/i] (Off / On) controls, plus ~90+ bug fixes across native D3D11/D3D12, frame generation, UI lifecycle and vanilla engine hot paths.
+[*][b]Opt-In 4K Knobs & Polish:[/b] new [i]Shadow cascades[/i] (Vanilla / Two) and [i]Fast bloom[/i] (Off / On) controls, plus 50+ vanilla Phoenix Point engine, GC, AI & loading fixes and Renderforge upscaling/FG/UI stability polish.
 [*][b]Updated Vendor SDKs:[/b] NVIDIA DLSS 310.9.16, Streamline 2.14.16 (DLSS-G 310.9.16), NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2), Intel XeSS 3.0.2.
 [/list]
 
@@ -47,7 +47,7 @@
 
 [h1]How to use[/h1]
 [list=1]
-[*]Enable Renderforge under Mods and restart once (updates may need another restart).
+[*]Enable Renderforge under Mods and restart once.
 [*]Options > Graphics: renderer, upscaler, quality, FG, sharpness, filters, sliders and quality controls.
 [*]Options > Screen: FPS limiter and Pixel-perfect UI. Mods > Renderforge: Performance fixes, Skip intro movies, Shadow cascades, Fast bloom, overlay and hotkeys.
 [*]Settings apply live except renderer (choose, Apply, accept restart) and Skip intro movies (next launch). Unsupported choices are greyed out.

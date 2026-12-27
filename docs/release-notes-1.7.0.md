@@ -1,8 +1,6 @@
 # Renderforge 1.7.0
 
-Major performance, fast-boot, SDK upgrade, and stability release — 90+ fixes across the native D3D11/D3D12 shim, managed UI/ModSDK lifecycle, frame generation, and Phoenix Point engine hot paths.
-
-**After updating, start the game, quit, and start it again.** The native part of the mod is replaced on the first launch and only loads on the next one (the mod log says `updated staged native shim (takes effect after restart)`).
+Major performance, fast-boot, SDK upgrade, and stability release — patches 50+ vanilla Phoenix Point engine bottlenecks and GC stutter sources alongside Renderforge upscaling, frame generation, and UI stability polish.
 
 ## Updated vendor SDKs
 
@@ -35,11 +33,11 @@ Hardware: **AMD Ryzen 7 9800X3D**, **NVIDIA GeForce RTX 5070 Ti 16 GB (Driver 61
 | Geoscape (paused / flying + hover) | GC stutters, max 14.3 ms | **0 GC**, max 7.7 ms | **-46% max spike**, alloc **-85%..-95%**, MAE **1.32–1.74** (control 1.10–1.46) |
 | Frame Generation (DXGI 239 Hz physical proof) | 60 FPS base | DLSS-G 2x 120 / 3x 180 / 4x 236; FSR-FG 2x 120; XeSS-FG 2x 120 FPS | Verified sub-frame motion interpolation; HUD diff **0.000–0.002** |
 
-## Summary of 90+ fixes & optimizations
+## Summary of vanilla engine fixes & Renderforge polish
 
 - **Native D3D11 / D3D12 & vendor runtimes**: upgraded to FFX 2.4.0, DLSS 310.9.16, and Streamline 2.14.16; fixed D3D12 DLSS HDR + AutoExposure handling, Streamline 2.14 queue cap, FSR 4.0.2 ML auto-selection, SceneStyle/Grade parity across providers, VRAM/watchdog edge cases, and hardened FSR-FG / XeSS-FG generation watchdogs; preserved floating-point precision in `Dlss_Timings` with `InvariantCulture` formatting.
 - **Managed UI, overlay & ModSDK lifecycle**: resolved ModSDK compatibility and audit issues, switched startup to lazy initialization, eliminated hot-path and analyzer GC allocations across Renderforge, displayed achieved FG ratio in the benchmark overlay, and fixed Workshop VDF escaping and relative paths.
-- **Engine, UI & GC performance overhaul**: zero-GC hot paths for Engine/Input, Tactical, Geoscape/Interception, UI trackers, tooltips, DynamicDecals, ColorGrading, MapObstructions, ObstructFader, Fracture, and I2.Loc; GPU DepthNormals/decals/SMAA/Bloom optimizations; loading/save LRU, bulk `byte[]` serialization fast paths, DefRepository indexing, and Geoscape root retention across `Geo → Tac → Geo` transitions; deterministic AI turn optimizations (visibility/cover caching, precalculation, async move targets, overwatch fast skips).
+- **Vanilla Phoenix Point engine, UI & GC overhaul (50+ bottlenecks)**: zero-GC hot paths for Engine/Input, Tactical, Geoscape/Interception, UI trackers, tooltips, DynamicDecals, ColorGrading, MapObstructions, ObstructFader, Fracture, and I2.Loc; GPU DepthNormals/decals/SMAA/Bloom optimizations; loading/save LRU, bulk `byte[]` serialization fast paths, DefRepository indexing, and Geoscape root retention across `Geo → Tac → Geo` transitions; deterministic AI turn optimizations (visibility/cover caching, precalculation, async move targets, overwatch fast skips).
 - **Fast-Boot & SSD save cache**: `Skip intro movies` short-circuits `IntroMovie` and `UIStateHomeScreenCutscene` while deferring cleanly to TFTV; checksummed `save-meta-v1.bin` caches eligible `ManualSave` headers on disk.
 
 ## Verification

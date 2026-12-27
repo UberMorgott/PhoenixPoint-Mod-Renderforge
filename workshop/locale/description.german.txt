@@ -6,7 +6,7 @@
 [list]
 [*][b]Leistungsoptimierungen:[/b] Live-Schalter bei verlustfreier Bildqualität. Beseitigt GC-Ruckler in Taktik, Geoscape und UI, beschleunigt KI-Züge und Ladezeiten; kompatibel mit TFTV & Multiplayer.
 [*][b]Fast-Boot & SSD-Speichercache:[/b] [i]Intro-Videos überspringen[/i] umgeht die ~9.5s unüberspringbare Intro-Sperre und ~96s Start-Videos und überlässt TFTV sauber den Vorrang. Ein dauerhafter SSD-Cache mit Prüfsumme beschleunigt das Einlesen manueller [code].zsav[/code]-Spielstände.
-[*][b]Optionale 4K-Regler & ~90+ Fixes:[/b] [i]Schattenkaskaden[/i] (Vanilla / Two), [i]Schneller Bloom[/i] (Off / On) sowie ~90+ Bugfixes in D3D11/D3D12, FG, UI-Lebenszyklus und Engine-Hotpaths.
+[*][b]Optionale 4K-Regler & Feinschliff:[/b] [i]Schattenkaskaden[/i] (Vanilla / Two), [i]Schneller Bloom[/i] (Off / On), 50+ Korrekturen an Vanilla-Engine, GC, KI & Ladezeiten von Phoenix Point sowie Stabilitäts-Feinschliff für Renderforge-Upscaling/FG/UI.
 [*][b]Aktualisierte SDKs:[/b] NVIDIA DLSS 310.9.16, Streamline 2.14.16 (DLSS-G 310.9.16), NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2), Intel XeSS 3.0.2.
 [/list]
 
@@ -47,7 +47,7 @@
 
 [h1]So geht's[/h1]
 [list=1]
-[*]Aktiviere Renderforge unter Mods und starte einmal neu (nach Updates ggf. erneut).
+[*]Aktiviere Renderforge unter Mods und starte einmal neu.
 [*]Options > Graphics: Renderer, Upscaler, Qualität, FG, Schärfe, Filter, Regler und Detailoptionen.
 [*]Options > Screen: FPS-Limit und Pixel-perfect UI. Mods > Renderforge: Leistungsoptimierungen, Intro-Videos überspringen, Schattenkaskaden, Schneller Bloom, Overlay und Tastenkürzel.
 [*]Alles gilt sofort, außer Renderer (auswählen, Apply, Neustart) und Intro-Skip (nächster Start). Nicht unterstützte Optionen sind ausgegraut.

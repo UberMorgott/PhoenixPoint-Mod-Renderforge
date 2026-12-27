@@ -6,7 +6,7 @@
 [list]
 [*][b]Optimisations de performances :[/b] activation en direct sans perte visuelle. Élimine les saccades GC en tactique, Géoscape et UI, accélère les tours IA et les chargements ; compatible TFTV et Multiplayer.
 [*][b]Démarrage rapide & cache SSD des sauvegardes :[/b] [i]Passer les cinématiques d'intro[/i] contourne le verrou d'intro non passable (~9.5s) et les ~96s de cinématiques, en cédant proprement la priorité à TFTV. Un cache SSD persistant avec somme de contrôle accélère l'analyse des sauvegardes manuelles [code].zsav[/code].
-[*][b]Options 4K facultatives & ~90+ correctifs :[/b] [i]Cascades d'ombres[/i] (Vanilla / Two), [i]Bloom rapide[/i] (Off / On), plus ~90+ correctifs dans D3D11/D3D12, FG, cycle de vie UI et chemins critiques du moteur.
+[*][b]Options 4K & finitions :[/b] [i]Cascades d'ombres[/i] (Vanilla / Two), [i]Bloom rapide[/i] (Off / On), 50+ correctifs moteur, GC, IA et chargements du jeu de base Phoenix Point, plus des améliorations de stabilité pour l'upscaling/FG/UI de Renderforge.
 [*][b]SDK mis à jour :[/b] NVIDIA DLSS 310.9.16, Streamline 2.14.16 (DLSS-G 310.9.16), NIS 1.0.3, AMD FidelityFX 2.4.0 (FSR 4.1.2 / FG 4.0.2), Intel XeSS 3.0.2.
 [/list]
 
@@ -47,7 +47,7 @@
 
 [h1]Utilisation[/h1]
 [list=1]
-[*]Activez Renderforge dans Mods et redémarrez une fois (une mise à jour peut exiger un autre redémarrage).
+[*]Activez Renderforge dans Mods et redémarrez une fois.
 [*]Options > Graphics : rendu, mise à l'échelle, qualité, FG, netteté, filtres, curseurs et qualité graphique.
 [*]Options > Screen : limiteur FPS et Pixel-perfect UI. Mods > Renderforge : optimisations, passer les cinématiques, Cascades d'ombres, Bloom rapide, overlay et raccourcis.
 [*]Effet immédiat sauf rendu (choisir, Apply, redémarrer) et intro (prochain lancement). Options incompatibles grisées.
