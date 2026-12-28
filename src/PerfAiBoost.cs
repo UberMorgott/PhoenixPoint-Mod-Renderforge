@@ -3214,6 +3214,8 @@ namespace Renderforge
     {
         static bool Prepare() => PerfAiBoost.InitAiEvalBridge();
 
+        // Low priority so mod Prefixes (e.g. TFTVAISquadTasks) run first.
+        [HarmonyPriority(Priority.Low)]
         static bool Prefix(
             AIFaction __instance,
             AIAction action,
@@ -3309,6 +3311,8 @@ namespace Renderforge
     {
         static bool Prepare() => AccessTools.Method(typeof(AIUtil), nameof(AIUtil.GetShootTargetsWithScores), new[] { typeof(Weapon), typeof(TacticalAbilityTarget), typeof(Vector3) }) != null;
 
+        // Low priority so mod Prefixes (e.g. TFTVAIShotMemo) run first.
+        [HarmonyPriority(Priority.Low)]
         static bool Prefix(Weapon weapon, TacticalAbilityTarget target, Vector3 shooterPosition, ref List<KeyValuePair<TacticalAbilityTarget, float>> __result) =>
             PerfAiBoost.GetShootTargetsWithScoresPrefix(weapon, target, shooterPosition, ref __result);
     }

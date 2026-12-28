@@ -773,10 +773,10 @@ namespace Renderforge
 
             private bool Evaluate(CastResult r)
             {
-                Collider col = r.Collider;
-                TacticalActorBase tab = col.GetComponentInParent<TacticalActorBase>();
-                if (tab != null && !_viewer.TacticalFaction.Vision.IsRevealed(tab))
+                // Call through IgnoreNonVisibleActors so mod postfixes (e.g. TFTV stair ramps / cutout holes) run.
+                if (!TacticalMap.IgnoreNonVisibleActors(_viewer, r))
                     return false;
+                Collider col = r.Collider;
                 ActorComponent ac = col.GetComponentInParent<ActorComponent>();
                 if (ac != null && ac == _viewer)
                     return false;
@@ -1864,6 +1864,9 @@ namespace Renderforge
     internal static class PerfGcTactical_TacticalMap_IgnoreMeAndNonVisibleActors_Patch
     {
         static bool Prepare() => PerfGcTactical.InitIgnoreFilterBridge();
+
+        // Low priority so other mods' Prefixes run before our cached replacement.
+        [HarmonyPriority(Priority.Low)]
         static bool Prefix(TacticalActorBase viewerActor, ActorComponent[] additionalIgnoredActors, ref Func<CastResult, bool> __result) =>
             PerfGcTactical.IgnoreMeAndNonVisibleActorsPrefix(viewerActor, additionalIgnoredActors, ref __result);
     }
@@ -1926,6 +1929,9 @@ namespace Renderforge
     internal static class PerfGcTactical_DamagePayload_CalculateDamageResultForAiTarget_Patch
     {
         static bool Prepare() => PerfGcTactical.InitAiDamageCalcBridge();
+
+        // Low priority so mod Prefixes (e.g. TFTVAIHitChance) run first.
+        [HarmonyPriority(Priority.Low)]
         static bool Prefix(DamagePayload __instance, TacticalActorBase targetActorBase, IDamageReceiver receiver, ref DamageResult damageResult) =>
             PerfGcTactical.CalculateDamageResultForAiTargetPrefix(__instance, targetActorBase, receiver, ref damageResult);
     }
